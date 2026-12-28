@@ -8,7 +8,7 @@ A silent, one-to-one LAN messenger for Windows and Linux, written in C++ with FL
 
 [Windows x86](https://github.com/SlopperMcSloppington/Wireline/releases/download/v1.0/Wireline-1.0-Windows.zip) · [Linux x86-64 glibc](https://github.com/SlopperMcSloppington/Wireline/releases/download/v1.0/Wireline-1.0-Linux.tar.gz) · [Source code](https://github.com/SlopperMcSloppington/Wireline/releases/download/v1.0/Wireline-1.0-Source.zip)
 
-Tested across Windows 7 SP1, Debian and Void Linux glibc. The Windows build targets XP, which remains untested.
+Tested on Windows XP SP3 (x86), Windows 7 SP1, Debian and Void Linux (glibc).
 
 ## Start a chat
 

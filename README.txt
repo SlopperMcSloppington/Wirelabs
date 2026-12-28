@@ -3,7 +3,7 @@ WIRELINE 1.0  /  LAN direct chat
 Final release. No updates or patches will ever be pushed, including security fixes.
 
 Windows: extract and open Wireline.exe. 32-bit x86 build targeting XP and
-later. Tested on Windows 7 SP1. XP remains untested.
+later. Tested on Windows XP SP3 (x86) and Windows 7 SP1.
 Linux: extract and run ./wireline (chmod +x wireline if needed).
 Built on Debian 13 x86-64 with glibc. Requires X11 or XWayland, standard X
 libraries and fontconfig. For musl, 32-bit or older systems build locally.
