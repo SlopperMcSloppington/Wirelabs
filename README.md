@@ -20,3 +20,7 @@ Tested across Windows 7 SP1, Debian and Void Linux glibc. The Windows build targ
 Use Wireline only on a trusted local subnet. Messages travel in plain text and nicknames are unverified. Disconnecting clears the chat window. Wireline writes no message logs.
 
 See [README.txt](README.txt) for build instructions, limits and Linux menu setup. FLTK is distributed under [its own license](FLTK-LICENSE.txt).
+
+## License
+
+Wireline v1.0, including the source code and Windows and Linux executables published under the v1.0 tag, is licensed under the [GNU General Public License, version 3 only](LICENSE) (GPL-3.0-only). Wireline comes without warranty. FLTK retains [its own license](FLTK-LICENSE.txt).
