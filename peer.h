@@ -208,9 +208,9 @@ struct Link {
   bool first = true, dead = false;
   explicit Link(SOCKET s, bool dial, const string &addr)
       : fd(s), client(dial), phase(dial ? Connecting : Keys),
-        until(time(nullptr) + 12), ip(addr) {
+        until(time(nullptr) + (dial ? 12 : 5)), ip(addr) {
     crypto_kx_keypair(bytes(pub), sk);
-    output = "WLA3" + pub;
+    output = "WL02" + pub;
   }
   ~Link() {
     closesocket(fd);
@@ -221,10 +221,10 @@ struct Link {
   }
   bool handshake() {
     remote = input.substr(4, 32);
-    if (input.compare(0, 4, "WLA3") || remote == pub)
+    if (input.compare(0, 4, "WL02") || remote == pub)
       return false;
     input.erase(0, 36);
-    context = "Wirelabs/3/" + (client ? pub + remote : remote + pub);
+    context = "Wirelabs/0.2/" + (client ? pub + remote : remote + pub);
     Byte outbound[32] = {};
     int r = (client ? crypto_kx_client_session_keys
                     : crypto_kx_server_session_keys)(
@@ -237,7 +237,7 @@ struct Link {
     sodium_memzero(outbound, sizeof outbound);
     output += h;
     phase = client ? Waiting : Request;
-    until = time(nullptr) + (client ? 135 : 10);
+    until = time(nullptr) + (client ? 75 : 5);
     return true;
   }
   void put(const string &s) {
@@ -251,7 +251,7 @@ struct Link {
     output += frame(data);
   }
   bool pump() {
-    if (dead || (phase != Live && time(nullptr) > until))
+    if (dead || (phase != Live && time(nullptr) >= until))
       return false;
     if (phase == Connecting) {
       fd_set w, e;
@@ -324,7 +324,36 @@ struct Link {
 struct Peer {
   enum State { Idle, Joining, Ask, Chat, Retry };
   Room mls;
-  Rate attempts, sendRate;
+  Rate sendRate;
+  std::map<string, Rate> attempts;
+  std::map<string, time_t> cooldown;
+  // Incomplete handshakes and approval requests share a bounded queue.
+  bool admit(const string &addr) {
+    if (locked || !(state == Idle || state == Ask ||
+        (hosting && group && state == Chat && roster.size() < 15)))
+      return false;
+    const auto now = time(nullptr);
+    for (auto it = attempts.begin(); it != attempts.end(); )
+      if (it->second.window != now) it = attempts.erase(it); else ++it;
+    for (auto it = cooldown.begin(); it != cooldown.end(); )
+      if (it->second <= now) it = cooldown.erase(it); else ++it;
+    if (cooldown.count(addr)) return false;
+    unsigned pendingCount = 0;
+    for (const auto &link : links) {
+      if (link->phase == Link::Live || link->dead) continue;
+      if (link->ip == addr) return false;
+      ++pendingCount;
+    }
+    return pendingCount < 8 && attempts[addr].allow(16);
+  }
+  bool directBound() const {
+    if (state != Chat || group || links.size() != 1 || roster.size() != 2)
+      return false;
+    const Link &l = *links.front();
+    auto peer = roster.find(other);
+    return !l.dead && l.phase == Link::Live && l.user == other &&
+           peer != roster.end() && peer->second == l.key && other != name;
+  }
   bool changing = false;
   bool locked = false, strict = false;
   unsigned retries = 0;
@@ -359,7 +388,7 @@ struct Peer {
   }
   bool ready() const {
     return !changing && (group ? (!strict || checked.size()+1 == roster.size())
-                               : (mutual && checked.count(other)));
+                               : (directBound() && mutual && checked.count(other)));
   }
   void lockRoom() {
     if (!group || !hosting)
@@ -414,6 +443,8 @@ struct Peer {
     return b;
   }
   void start(Net n) {
+    if (state != Idle) return;
+    links.clear();
     if (server != INVALID_SOCKET)
       closesocket(server);
     net = n;
@@ -525,6 +556,7 @@ struct Peer {
       status = "Choose a valid nickname and local address";
       return;
     }
+    links.clear();
     init(me, true, true);
     strict = require;
     if (!mls.apply('H', ""))
@@ -570,6 +602,7 @@ struct Peer {
       status = "Connection failed";
       return;
     }
+    links.clear();
     init(me, room, false);
     links.emplace_back(new Link(fd, true, target));
     ip = target;
@@ -600,11 +633,14 @@ struct Peer {
     Link *l = request();
     if (!l)
       return;
+    if (time(nullptr) >= l->until) return;
+    if (!group && state != Ask) return;
     if (state == Ask) {
       if (!nick(me) || lower(me) == lower(l->user)) {
         status = "Choose a valid, different nickname";
         return;
       }
+      links.remove_if([l](const std::unique_ptr<Link> &x) { return x.get() != l; });
       init(me, false, true);
     }
     if (!hosting || locked || roster.size() >= 15 ||
@@ -653,9 +689,8 @@ struct Peer {
     restoreTrust();
   }
   void decline() {
-    if (state == Ask)
-      stop("Declined");
-    else if (auto l = request()) {
+    if (auto l = request()) {
+      cooldown[l->ip] = time(nullptr) + 5;
       l->dead = true;
       status = "Request declined";
     }
@@ -722,7 +757,7 @@ struct Peer {
     return true;
   }
   string scope() const {
-    return group ? "WLA3/group/" + hostKey : "WLA3/dm/" + links.front()->context;
+    return group ? "WL02/group/" + hostKey : "WL02/dm/" + links.front()->context;
   }
   bool say(const string &text) {
     auto fail = [&](const string &why) { status = why; return false; };
@@ -741,9 +776,12 @@ struct Peer {
         return fail("Group encryption failed. Rejoin the group.");
       packet = "Z" + enc;
     }
-    for (auto &l : links)
-      if (l->phase == Link::Live)
-        l->put(packet);
+    if (!group) {
+      links.front()->put(packet);
+    } else {
+      for (auto &l : links)
+        if (l->phase == Link::Live) l->put(packet);
+    }
     auto &receipt = pendingMessages[serial];
     receipt.until = time(nullptr) + 15;
     for (auto &m : roster)
@@ -757,6 +795,8 @@ struct Peer {
       return false;
     l.heard = time(nullptr);
     string s = wire;
+    if (!group && state == Chat && (!directBound() || links.front().get() != &l))
+      return false;
     if (!group && state == Chat && l.phase == Link::Live && s == "V") {
       mutual = true;
       status = "Peer verified your identity.";
@@ -786,6 +826,8 @@ struct Peer {
     }
 
     if (l.phase == Link::Request || l.phase == Link::Waiting) {
+      if (l.client && state != Joining) return false;
+      if (!l.client && !group && state != Idle && state != Ask) return false;
       bool client = l.client;
       if (s.size() < 99 || s.size() > 122 || s[0] != (client ? 'A' : 'Q'))
         return false;
@@ -808,7 +850,7 @@ struct Peer {
         if (locked || roster.size() >= 15)
           return false;
         l.phase = Link::Pending;
-        l.until = time(nullptr) + 120;
+        l.until = time(nullptr) + (group && strict ? 60 : 30);
         if (!group) {
           state = Ask;
           other = u;
@@ -962,21 +1004,28 @@ struct Peer {
     if (server != INVALID_SOCKET) {
       sockaddr_in a = {};
       Len len = sizeof a;
-      SOCKET s = accept(server, (sockaddr *)&a, &len);
-      if (s != INVALID_SOCKET) {
-        if (!attempts.allow(24) || locked ||
-            !allowed(ntohl(a.sin_addr.s_addr)) || !asyncSocket(s) ||
-            !((state == Idle && links.empty()) ||
-              (hosting && group && roster.size() < 15 && links.size() < 18)))
+      // Drain a bounded batch so one noisy source cannot use every tick.
+      for (int i = 0; i < 16; ++i) {
+        len = sizeof a;
+        SOCKET s = accept(server, (sockaddr *)&a, &len);
+        if (s == INVALID_SOCKET) break;
+        string addr = inet_ntoa(a.sin_addr);
+        if (!allowed(ntohl(a.sin_addr.s_addr)) || !asyncSocket(s) || !admit(addr))
           closesocket(s);
         else
-          links.emplace_back(new Link(s, false, inet_ntoa(a.sin_addr)));
+          links.emplace_back(new Link(s, false, addr));
       }
     }
     for (auto it = links.begin(); it != links.end();) {
       Link &l = **it;
       if (step(l)) {
         ++it;
+        continue;
+      }
+      if (!l.client && l.phase != Link::Live) {
+        if (time(nullptr) >= l.until)
+          cooldown[l.ip] = time(nullptr) + 10;
+        it = links.erase(it);
         continue;
       }
       if (!hosting && l.client && retries < 3 &&
@@ -998,7 +1047,7 @@ struct Peer {
         if (state == Chat) return stop(l.lost ? "Connection lost." : "Chat closed or invalid data received.");
         if (time(nullptr) > l.until) return stop("Connection or approval timed out.");
         if (l.phase == Link::Connecting) return stop("Cannot connect. Check IP, port and firewall.");
-        if (l.phase == Link::Keys) return stop("Handshake failed. Both sides need Alpha 3.");
+        if (l.phase == Link::Keys) return stop("Handshake failed. Both sides need Wirelabs 0.2.");
         if (l.phase == Link::Pending) return stop("Request withdrawn.");
         return stop("Join failed or declined. Check mode, nickname and room capacity.");
       }
@@ -1020,6 +1069,17 @@ struct Peer {
       it = links.erase(it);
       if (active)
         rosterUpdate();
+    }
+    if (state == Ask) {
+      if (auto next = request()) {
+        other = next->user;
+        ip = next->ip;
+      } else {
+        state = Idle;
+        ip.clear();
+        other.clear();
+        status = "Request closed";
+      }
     }
   }
 };

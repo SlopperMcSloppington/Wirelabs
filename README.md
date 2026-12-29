@@ -1,6 +1,6 @@
-# Wirelabs 0.1-alpha.3
+# Wirelabs 0.2
 
-A private, experimental LAN messenger based on Wireline. No accounts, passwords, internet service, message logs or notification sounds. All peers must use Alpha 3. There is no plaintext or earlier version fallback.
+An experimental LAN messenger based on Wireline. No accounts, passwords, internet service, message logs or notification sounds. All peers must use Wirelabs 0.2. There is no plaintext or earlier version fallback.
 
 ## Run
 
@@ -14,6 +14,10 @@ Linux x86-64 with glibc 2.39 or later, X11 or XWayland and standard X libraries.
 4. For a group, select Host group or Verified host and click Host. Everyone else selects Join group and enters the host address. The host approves each request. The 15-person limit includes the host.
 5. Enter sends. Disconnect clears your conversation. The host leaving ends a group. No offline delivery. Match each queued number with its Delivered line. A receipt means each recipient app accepted the message. It does not mean everyone read it. Missing receipts after 15 seconds, roster changes and disconnects leave delivery unconfirmed. Check with recipients before resending. Messages are never automatically resent to a different roster.
 
+## Connection handling in 0.2
+
+Direct chats use one connection. Accepting one closes competing requests. Starting an outgoing connection or hosting clears incomplete inbound handshakes. Only one pending request per source IP is allowed, with up to eight pending separately from group seats. A handshake stage expires after five seconds. Approve within 30 seconds (60 for verified groups). Declines pause new requests from that address for five seconds, timeouts for ten. Devices sharing an IP should join one at a time.
+
 ## Verification and controls
 
 Connections use fresh transport keys. Your signing identity for a given nickname and verified name/key pairs stay in memory until you quit. A different key needs fresh verification. Compare the 32-character codes in person or over an independently trusted channel. Open Verify, select a member and enter that person's code. Repeat in both directions. A verified label applies only to messages received after verification. Stop if a code does not match. Nicknames are unique within a room ignoring case. They are not permanent identities.
@@ -26,7 +30,7 @@ After an unexpected network loss, the connecting side retries with a fresh sessi
 
 ## Security boundaries
 
-Use test data. No independent security audit has been completed. A home LAN can still contain compromised devices. Verify identities before sharing anything private. IP addresses, timing and traffic sizes are visible. A participant can always copy messages.
+Use test data. Automated source review does not establish security. A home LAN can still contain compromised devices. Verify identities before sharing anything private. IP addresses, timing and traffic sizes are visible. A participant can always copy messages.
 
 Direct connections use libsodium crypto_kx and XChaCha20-Poly1305 secretstream. Ed25519 signatures bind each in-memory identity to the connection and messages. The verification code covers the signing key and nickname. Group messages also use MLS via mls-rs with RustCrypto, with fresh epochs on additions and removals. The host is a member and can read all group messages. It relays the same MLS ciphertext to other members, controls admission and ordering, and can suppress delivery. The app checks the advertised roster against MLS credentials. Verification is local and cannot force modified clients to follow the UI policy.
 
@@ -36,6 +40,6 @@ Session and stream keys are cleared on teardown, the current transcript is overw
 
 The source archive includes Cargo.lock. Initial development builds need toolchains and dependencies. Runtime uses no internet services. On Linux install Rust 1.92, g++, FLTK 1.3 development files and libsodium development files. Run sh build-linux.sh. The packaged builds use FLTK 1.3.11 and libsodium 1.0.23 linked statically.
 
-For Windows use an i686 MinGW-w64 toolchain and Rust with rust-src and support for Cargo build-std. Build FLTK and libsodium for that toolchain first. Set F to the FLTK source tree and S to the libsodium src/libsodium directory. Run sh build-windows.sh with a nightly Cargo supporting the i686-win7-windows-gnu target. The alpha was cross-built using Rust 1.92 with build-std enabled.
+For Windows use an i686 MinGW-w64 toolchain and Rust with rust-src and support for Cargo build-std. Build FLTK and libsodium for that toolchain first. Set F to the FLTK source tree and S to the libsodium src/libsodium directory. Run sh build-windows.sh with a nightly Cargo supporting the i686-win7-windows-gnu target. The Windows executable was cross-built using Rust 1.92 with build-std enabled.
 
 Wirelabs is derived from Wireline. GPL-3.0-only. See LICENSE, FLTK-LICENSE.txt, SODIUM-LICENSE.txt and THIRD-PARTY.txt.

@@ -33,10 +33,17 @@ int main() {
   };
   auto &h = p[0];
   auto &a = p[1];
+  // Model a distinct source awaiting the handshake before starting a DM.
+  a.links.emplace_back(new Link(INVALID_SOCKET, false, "192.168.1.42"));
+  CHECK(!a.admit("192.168.1.42") && a.admit("192.168.1.43"));
   a.dial(h.address(), "Hugo");
+  CHECK(a.links.size() == 1 && a.links.front()->client);
   pump();
   CHECK(h.request());
+  CHECK(!h.admit("127.0.0.1") && h.admit("192.168.1.43"));
+  h.links.emplace_back(new Link(INVALID_SOCKET, false, "192.168.1.43"));
   h.approve("Marisa");
+  CHECK(h.directBound() && h.links.size() == 1);
   pump();
   CHECK(h.state == Peer::Chat && a.state == Peer::Chat);
   CHECK(!h.verify("Hugo", "bad") && h.verify("Hugo", a.code("Hugo")));
@@ -44,6 +51,11 @@ int main() {
   CHECK(a.verify("Marisa", h.code("Marisa")));
   pump();
   string prior = a.code("Hugo");
+  CHECK(a.directBound());
+  a.links.emplace_back(new Link(INVALID_SOCKET, false, "192.168.1.44"));
+  a.links.back()->phase = Link::Live;
+  CHECK(!a.say("blocked on ambiguous transport") && a.links.back()->output.size() == 36);
+  a.links.pop_back();
   CHECK(a.say("secret message"));
   CHECK(a.links.front()->output.find("secret message") == string::npos);
   pump();
@@ -75,6 +87,8 @@ int main() {
   h.decline();
   pump();
   CHECK(a.state == Peer::Idle);
+  CHECK(!h.admit("127.0.0.1") && h.admit("192.168.1.43"));
+  h.cooldown["127.0.0.1"] = 0;
   p[3].dial(h.address(), "Hugo");
   pump();
   h.approve("Marisa");
@@ -82,7 +96,14 @@ int main() {
   CHECK(h.status.find("Identity changed") == 0 && !h.ready());
   p[3].stop();
   pump();
+  h.links.emplace_back(new Link(INVALID_SOCKET, false, "192.168.1.42"));
   h.host("Host");
+  CHECK(h.links.empty());
+  h.links.emplace_back(new Link(INVALID_SOCKET, false, "192.168.1.42"));
+  h.links.front()->until = 0;
+  h.tick();
+  CHECK(!h.admit("192.168.1.42") && h.admit("192.168.1.43"));
+  CHECK(h.links.empty() && h.state == Peer::Chat);
   for (int i = 1; i <= 14; i++) {
     p[i].dial(h.address(), i == 1 ? "Hugo" : "User" + std::to_string(i), true);
     pump();
