@@ -1,0 +1,12 @@
+[package]
+name="wirelabs_mls"
+version="0.2.0"
+edition="2021"
+[lib]
+crate-type=["staticlib"]
+[dependencies]
+mls-rs={version="=0.58.2",default-features=false,features=["std","rfc_compliant","tree_index"]}
+mls-rs-crypto-rustcrypto="=0.24.0"
+[profile.release]
+opt-level="s"
+strip="debuginfo"
