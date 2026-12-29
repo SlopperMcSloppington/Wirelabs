@@ -1,49 +1,200 @@
 #include "peer.h"
-#include <cassert>
-struct Test : Peer {
-  string log;
+#include <cstdlib>
+#define CHECK(x)                                                               \
+  do {                                                                         \
+    if (!(x)) {                                                                \
+      fprintf(stderr, "CHECK failed at %d: %s\n", __LINE__, #x);               \
+      std::abort();                                                            \
+    }                                                                          \
+  } while (false)
+#include <signal.h>
+struct T : Peer {
+  string log, events;
+  void event(const string &s) override { events += s + "\n"; }
   void clear() override { log.clear(); }
-  void line(const string &u, const string &t) override { log += u + " " + t; }
+  void line(const string &u, const string &t) override {
+    log += u + ":" + t + "\n";
+  }
 };
 int main() {
-  Test a, b, c;
-  a.start(a.net);
-  b.start(b.net);
-  c.start(c.net);
-  assert(a.port && b.port && a.port != b.port);
+  signal(SIGPIPE, SIG_IGN);
+  CHECK(sodium_init() >= 0);
+  T p[17];
+  for (auto &t : p) {
+    t.start(t.net);
+    CHECK(t.port);
+  }
   auto pump = [&] {
-    for (int i = 0; i < 40; i++) {
-      a.tick();
-      b.tick();
-      c.tick();
-      usleep(2000);
+    for (int i = 0; i < 70; i++) {
+      for (auto &t : p)
+        t.tick();
+      usleep(1000);
     }
   };
-  a.dial("8.8.8.8:1234", "Alice");
-  assert(a.state == Peer::Idle);
-  a.dial(b.address(), "Alice");
+  auto &h = p[0];
+  auto &a = p[1];
+  a.dial(h.address(), "Hugo");
   pump();
-  assert(b.state == Peer::Ask);
-  b.stop();
+  CHECK(h.request());
+  h.approve("Marisa");
   pump();
-  assert(a.state == Peer::Idle);
-  a.dial(b.address(), "Alice");
+  CHECK(h.state == Peer::Chat && a.state == Peer::Chat);
+  CHECK(!h.verify("Hugo", "bad") && h.verify("Hugo", a.code("Hugo")));
+  CHECK(!a.say("blocked") && !h.say("blocked"));
+  CHECK(a.verify("Marisa", h.code("Marisa")));
   pump();
-  b.approve("Bob");
+  string prior = a.code("Hugo");
+  CHECK(a.say("secret message"));
+  CHECK(a.links.front()->output.find("secret message") == string::npos);
   pump();
-  assert(a.state == Peer::Chat && b.state == Peer::Chat);
-  c.dial(b.address(), "Eve");
+  CHECK(a.pendingMessages.empty() && a.events.find("Delivered") != string::npos);
+  CHECK(h.log == "Hugo:secret message\n");
+  CHECK(h.say("reply"));
   pump();
-  assert(c.state == Peer::Idle);
-  assert(!a.say("abc\nxyz"));
-  assert(a.say("Hello"));
+  CHECK(a.log == h.log);
+  CHECK(a.say("timeout"));
+  a.pendingMessages.begin()->second.until = 0;
   pump();
-  assert(b.log == "Alice Hello");
-  assert(b.say("Hi"));
+  CHECK(a.events.find("Delivery unconfirmed") != string::npos);
+  a.links.front()->heard = time(nullptr) - 25;
   pump();
-  assert(a.log == "Alice HelloBob Hi");
+  CHECK(a.state == Peer::Retry);
+  a.retryAt = 0;
+  pump();
+  CHECK(h.request());
+  h.approve("Marisa");
+  pump();
+  CHECK(a.ready() && h.ready() && a.code("Hugo") == prior);
+  CHECK(a.say("tamper"));
+  a.links.front()->output.back() ^= 1;
+  pump();
+  CHECK(h.state == Peer::Idle && a.log.empty() && h.log.empty());
+  a.dial(h.address(), "Hugo");
+  pump();
+  CHECK(a.code("Hugo").empty());
+  h.decline();
+  pump();
+  CHECK(a.state == Peer::Idle);
+  p[3].dial(h.address(), "Hugo");
+  pump();
+  h.approve("Marisa");
+  pump();
+  CHECK(h.status.find("Identity changed") == 0 && !h.ready());
+  p[3].stop();
+  pump();
+  h.host("Host");
+  for (int i = 1; i <= 14; i++) {
+    p[i].dial(h.address(), i == 1 ? "Hugo" : "User" + std::to_string(i), true);
+    pump();
+    CHECK(h.request());
+    h.approve("Host");
+    pump();
+    CHECK(p[i].state == Peer::Chat);
+    if (i == 1) {
+      CHECK(prior == a.code("Hugo"));
+      p[16].dial(h.address(), "HUGO", true);
+      pump();
+      CHECK(!h.request() && p[16].state == Peer::Idle);
+    }
+  }
+  for (int i = 0; i < 15; i++) {
+    CHECK(p[i].roster.size() == 15);
+    CHECK(p[i].code("Hugo") == a.code("Hugo"));
+    CHECK(p[i].say("hello"));
+  }
+  pump();
+  for (int i = 0; i < 15; i++)
+    CHECK(std::count(p[i].log.begin(), p[i].log.end(), '\n') == 15);
+  pump();
+  for (int i = 0; i < 15; i++)
+    CHECK(p[i].pendingMessages.empty() && p[i].events.find("Delivered") != string::npos);
+  p[15].dial(h.address(), "Extra", true);
+  pump();
+  CHECK(p[15].state == Peer::Idle && !h.request());
+  CHECK(p[2].verify("Hugo", prior));
+  CHECK(p[2].verify("Hugo", a.code("Hugo")));
   a.stop();
   pump();
-  assert(a.log.empty() && b.log.empty() && b.state == Peer::Idle);
+  CHECK(p[2].checked.empty() && p[2].roster.size() == 14);
+  p[15].dial(h.address(), "Hugo", true);
+  pump();
+  h.approve("Host");
+  pump();
+  CHECK(p[15].log.empty());
+  CHECK(p[2].verify("Hugo", p[15].code("Hugo")));
+  CHECK(p[15].say("rejoined"));
+  pump();
+  CHECK(p[2].log.find("rejoined") != string::npos);
+  h.stop();
+  pump();
+  for (auto &t : p)
+    CHECK(t.state == Peer::Idle && t.log.empty());
+  CHECK(plain(u8"Olá 世界 Ελληνικά Привет"));
+  CHECK(!plain("\xc0\x80") && !plain("\xed\xa0\x80") &&
+        !plain("\xf4\x90\x80\x80"));
+  h.host("Owner", true);
+  a.dial(h.address(), "Hugo", true);
+  pump();
+  CHECK(h.request());
+  h.approve("Owner", "wrong");
+  pump();
+  CHECK(h.request() && h.roster.size() == 1);
+  h.approve("Owner", a.fingerprint(a.name, a.identity));
+  pump();
+  CHECK(a.strict && !a.ready() && h.ready() && !a.say("blocked"));
+  CHECK(a.verify("Owner", h.code("Owner")));
+  CHECK(a.say(u8"Olá 世界"));
+  pump();
+  CHECK(h.log.find(u8"Olá 世界") != string::npos);
+  auto &b = p[2];
+  h.lockRoom();
+  pump();
+  CHECK(a.locked);
+  b.dial(h.address(), "Bob", true);
+  pump();
+  CHECK(!h.request() && b.state == Peer::Idle);
+  h.lockRoom();
+  pump();
+  b.dial(h.address(), "Bob", true);
+  pump();
+  CHECK(h.request());
+  CHECK(a.say("in flight"));
+  h.approve("Owner", b.fingerprint(b.name, b.identity));
+  pump();
+  CHECK(a.events.find("unconfirmed") != string::npos);
+  CHECK(h.roster.size() == 3 && !a.ready());
+  CHECK(a.verify("Bob", b.code("Bob")));
+  CHECK(a.ready());
+  string stale;
+  CHECK(b.mls.run('E', "stale", stale));
+  h.kick("Bob");
+  pump();
+  CHECK(b.state == Peer::Idle && a.roster.size() == 2 && h.roster.size() == 2);
+  string clear;
+  CHECK(h.mls.run('M', stale, clear) && clear.empty());
+  CHECK(a.say("after kick"));
+  pump();
+  CHECK(h.log.find("after kick") != string::npos);
+  auto old = a.identity;
+  a.links.front()->heard = time(nullptr) - 25;
+  pump();
+  CHECK(a.state == Peer::Retry && h.roster.size() == 1);
+  a.retryAt = 0;
+  pump();
+  CHECK(h.request() && a.identity == old);
+  h.approve("Owner", a.fingerprint(a.name, a.identity));
+  pump();
+  CHECK(a.ready());
+  CHECK(a.verify("Owner", h.code("Owner")));
+  int sent = 0;
+  for (int i = 0; i < 40; i++)
+    if (a.say("slow"))
+      sent++;
+  CHECK(sent <= 8);
+  pump();
+  CHECK(h.roster.size() == 2);
+  h.stop();
+  pump();
+  CHECK(a.state == Peer::Idle);
   puts("PASS");
 }

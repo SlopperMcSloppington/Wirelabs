@@ -3,14 +3,14 @@ set -eu
 cd "$(dirname "$0")"
 base="${XDG_DATA_HOME:-$HOME/.local/share}"
 mkdir -p "$base/applications" "$base/icons/hicolor/256x256/apps" "$HOME/.local/bin"
-install -m755 wireline "$HOME/.local/bin/wireline"
-install -m644 Wireline.png "$base/icons/hicolor/256x256/apps/wireline.png"
-cat > "$base/applications/wireline.desktop" <<DESKTOP
+install -m755 wirelabs "$HOME/.local/bin/wirelabs"
+install -m644 Wirelabs.png "$base/icons/hicolor/256x256/apps/wirelabs.png"
+cat > "$base/applications/wirelabs.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
-Name=Wireline
-Exec="$HOME/.local/bin/wireline"
-Icon=wireline
+Name=Wirelabs
+Exec="$HOME/.local/bin/wirelabs"
+Icon=wirelabs
 Terminal=false
 Categories=Network;Chat;
 DESKTOP

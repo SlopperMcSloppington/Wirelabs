@@ -74,23 +74,335 @@ inline bool nick(const string &s) {
                              "XYZ0123456789._-") == string::npos;
 }
 inline bool plain(const string &s) {
-  if (s.empty() || s.size() > 1000)
+  if (s.empty() || s.size() > 4000)
     return false;
-  for (unsigned char c : s)
-    if (c < 32 || c > 126)
+  int count = 0;
+  for (size_t i = 0; i < s.size();) {
+    unsigned v = (unsigned char)s[i++];
+    int n = 0;
+    if (v >= 128) {
+      if (v < 194 || v > 244)
+        return false;
+      n = v < 224 ? 1 : v < 240 ? 2 : 3;
+      v &= (1u << (6 - n)) - 1;
+      for (int j = 0; j < n; j++) {
+        if (i >= s.size())
+          return false;
+        unsigned b = (unsigned char)s[i++];
+        if ((b & 192) != 128)
+          return false;
+        v = (v << 6) | (b & 63);
+      }
+      if ((n == 2 && v < 2048) || (n == 3 && v < 65536))
+        return false;
+    }
+    if (++count > 1000 || v < 32 || (v >= 127 && v <= 159) ||
+        (v >= 0xd800 && v <= 0xdfff) || v > 0x10ffff ||
+        (v >= 0x2028 && v <= 0x202e) || (v >= 0x2066 && v <= 0x2069))
       return false;
+  }
   return true;
 }
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <list>
+#include <map>
+#include <memory>
+#include <set>
+#include <sodium.h>
+
+using Byte = unsigned char;
+inline Byte *bytes(string &s) { return reinterpret_cast<Byte *>(&s[0]); }
+inline const Byte *readBytes(const string &s) {
+  return reinterpret_cast<const Byte *>(s.data());
+}
+inline string lower(string s) {
+  for (char &c : s)
+    c = std::tolower((unsigned char)c);
+  return s;
+}
+inline string hex(const string &s) {
+  std::vector<char> b(2 * s.size() + 1);
+  sodium_bin2hex(b.data(), b.size(), readBytes(s), s.size());
+  return b.data();
+}
+inline string counter(uint64_t n) {
+  string b(8, 0);
+  for (int i = 7; i >= 0; i--) {
+    b[i] = char(n);
+    n >>= 8;
+  }
+  return b;
+}
+inline string frame(const string &s) {
+  return string(1, char(s.size() >> 8)) + char(s.size()) + s;
+}
+inline bool validSig(const string &pk, const string &sig, const string &body) {
+  return pk.size() == 32 && sig.size() == 64 &&
+         !crypto_sign_verify_detached(readBytes(sig), readBytes(body),
+                                      body.size(), readBytes(pk));
+}
+extern "C" {
+void *room_new(const Byte *, const Byte *, size_t);
+int room_call(void *, Byte, const Byte *, size_t, Byte *, size_t);
+void room_free(void *);
+}
+struct Room {
+  void *p = nullptr;
+  ~Room() { reset(); }
+  void reset() {
+    room_free(p);
+    p = nullptr;
+  }
+  bool run(char op, const string &x, string &out) {
+    std::vector<Byte> b(64000);
+    int n = room_call(p, op, readBytes(x), x.size(), b.data(), b.size());
+    if (n < 0)
+      return false;
+    out.assign((char *)b.data(), n);
+    sodium_memzero(b.data(), b.size());
+    return true;
+  }
+  bool apply(char op, const string &x) {
+    string tmp;
+    return run(op, x, tmp);
+  }
+};
+struct Rate {
+  time_t window = 0;
+  unsigned count = 0;
+  bool allow(unsigned limit) {
+    time_t now = time(nullptr);
+    if (now != window) {
+      count = 0;
+      window = now;
+    }
+    return ++count <= limit;
+  }
+};
+struct Link {
+  string package;
+  Rate traffic;
+  time_t heard = time(nullptr), ping = time(nullptr);
+  bool lost = false;
+  void bye() {
+    if (phase == Live && !dead) {
+      put("X");
+      if (!output.empty())
+        send(fd, output.data(), (int)output.size(), 0);
+    }
+    dead = true;
+  }
+
+  enum Phase { Connecting, Keys, Request, Pending, Waiting, Live };
+  SOCKET fd;
+  bool client;
+  Phase phase;
+  time_t until;
+  string ip, input, output, user, key, context;
+  string pub = string(32, 0), remote;
+  Byte sk[32] = {};
+  crypto_secretstream_xchacha20poly1305_state tx = {}, rx = {};
+  Byte inbound[32] = {};
+  bool first = true, dead = false;
+  explicit Link(SOCKET s, bool dial, const string &addr)
+      : fd(s), client(dial), phase(dial ? Connecting : Keys),
+        until(time(nullptr) + 12), ip(addr) {
+    crypto_kx_keypair(bytes(pub), sk);
+    output = "WLA3" + pub;
+  }
+  ~Link() {
+    closesocket(fd);
+    sodium_memzero(sk, sizeof sk);
+    sodium_memzero(inbound, sizeof inbound);
+    sodium_memzero(&tx, sizeof tx);
+    sodium_memzero(&rx, sizeof rx);
+  }
+  bool handshake() {
+    remote = input.substr(4, 32);
+    if (input.compare(0, 4, "WLA3") || remote == pub)
+      return false;
+    input.erase(0, 36);
+    context = "Wirelabs/3/" + (client ? pub + remote : remote + pub);
+    Byte outbound[32] = {};
+    int r = (client ? crypto_kx_client_session_keys
+                    : crypto_kx_server_session_keys)(
+        inbound, outbound, readBytes(pub), sk, readBytes(remote));
+    sodium_memzero(sk, sizeof sk);
+    if (r)
+      return false;
+    string h(crypto_secretstream_xchacha20poly1305_HEADERBYTES, 0);
+    crypto_secretstream_xchacha20poly1305_init_push(&tx, bytes(h), outbound);
+    sodium_memzero(outbound, sizeof outbound);
+    output += h;
+    phase = client ? Waiting : Request;
+    until = time(nullptr) + (client ? 135 : 10);
+    return true;
+  }
+  void put(const string &s) {
+    if (dead || output.size() > 131072 || s.size() > 32000) {
+      dead = true;
+      return;
+    }
+    string data(s.size() + crypto_secretstream_xchacha20poly1305_ABYTES, 0);
+    crypto_secretstream_xchacha20poly1305_push(
+        &tx, bytes(data), nullptr, readBytes(s), s.size(), nullptr, 0, 0);
+    output += frame(data);
+  }
+  bool pump() {
+    if (dead || (phase != Live && time(nullptr) > until))
+      return false;
+    if (phase == Connecting) {
+      fd_set w, e;
+      FD_ZERO(&w);
+      FD_ZERO(&e);
+      FD_SET(fd, &w);
+      FD_SET(fd, &e);
+      timeval tv = {};
+      int r = select((int)fd + 1, nullptr, &w, &e, &tv);
+      if (!r)
+        return true;
+      int err = 0;
+      Len len = sizeof err;
+      if (r < 0 || FD_ISSET(fd, &e) ||
+          getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&err, &len) || err)
+        return false;
+      phase = Keys;
+    }
+    if (!output.empty()) {
+      int n = send(fd, output.data(), (int)output.size(), 0);
+      if (n > 0)
+        output.erase(0, n);
+      else if (!n || !pending()) {
+        lost = true;
+        return false;
+      }
+    }
+    char b[8192];
+    int n = recv(fd, b, sizeof b, 0);
+    if (n > 0)
+      input.append(b, n);
+    else if (!n || !pending()) {
+      lost = true;
+      return false;
+    }
+    return input.size() <= 65536;
+  }
+  // Return 0 for a partial record, -1 on any authentication or framing error.
+  int pull(string &s) {
+    if (first) {
+      unsigned h = crypto_secretstream_xchacha20poly1305_HEADERBYTES;
+      if (input.size() < h)
+        return 0;
+      if (crypto_secretstream_xchacha20poly1305_init_pull(&rx, readBytes(input),
+                                                          inbound))
+        return -1;
+      sodium_memzero(inbound, sizeof inbound);
+      input.erase(0, h);
+      first = false;
+    }
+    if (input.size() < 2)
+      return 0;
+    unsigned n = 256 * (Byte)input[0] + (Byte)input[1];
+    if (n < 18 || n > 32017)
+      return -1;
+    if (input.size() < n + 2)
+      return 0;
+    s.resize(n);
+    unsigned long long len = 0;
+    Byte tag = 0;
+    if (crypto_secretstream_xchacha20poly1305_pull(
+            &rx, bytes(s), &len, &tag, readBytes(input) + 2, n, nullptr, 0) ||
+        tag || !len)
+      return -1;
+    input.erase(0, n + 2);
+    s.resize(len);
+    return 1;
+  }
+};
 struct Peer {
-  enum State { Idle, Dial, Hello, Ask, Wait, Chat };
+  enum State { Idle, Joining, Ask, Chat, Retry };
+  Room mls;
+  Rate attempts, sendRate;
+  bool changing = false;
+  bool locked = false, strict = false;
+  unsigned retries = 0;
+  time_t retryAt = 0;
+  string retryName, retryIP;
+  bool retryGroup = false;
+  virtual void event(const string &) {}
+  // Only keep identity continuity while this instance is open.
+  Byte seed[32] = {};
+  bool seeded = false, mutual = false;
+  std::map<string,string> pins;
+  struct Receipt {
+    std::set<string> waiting;
+    time_t until;
+  };
+  std::map<uint64_t,Receipt> pendingMessages;
+  void restoreTrust() {
+    for (auto &m : roster) {
+      if (m.first == name || checked.count(m.first)) continue;
+      auto it = pins.find(m.first);
+      if (it == pins.end()) continue;
+      if (it->second == m.second) checked.insert(m.first);
+      else status = "Identity changed for " + m.first + ". Verify again.";
+    }
+    if (!group && checked.count(other))
+      links.front()->put("V");
+  }
+  void finishPending(const string &reason) {
+    for (auto &p : pendingMessages)
+      event("#" + std::to_string(p.first) + " unconfirmed: " + reason);
+    pendingMessages.clear();
+  }
+  bool ready() const {
+    return !changing && (group ? (!strict || checked.size()+1 == roster.size())
+                               : (mutual && checked.count(other)));
+  }
+  void lockRoom() {
+    if (!group || !hosting)
+      return;
+    locked = !locked;
+    if (locked)
+      for (auto &l : links)
+        if (l->phase != Link::Live)
+          l->dead = true;
+    event(locked ? "Group locked" : "Group unlocked");
+    rosterUpdate();
+  }
+  void kick(const string &who) {
+    if (!group || !hosting || who == name)
+      return;
+    for (auto &l : links)
+      if (l->user == who && l->phase == Link::Live) {
+        l->bye();
+        status = who + " removed";
+      }
+  }
+
   State state = Idle;
-  SOCKET server = INVALID_SOCKET, fd = INVALID_SOCKET;
+  SOCKET server = INVALID_SOCKET;
   Net net = {0x7f000001, 0xffffffff};
   unsigned port = 0;
-  string name, other, ip, in, out, status;
-  time_t deadline = 0;
+  string name, other, ip, status;
+  bool group = false, hosting = false;
+  std::list<std::unique_ptr<Link>> links;
+  std::map<string, string> roster;
+  std::map<string, uint64_t> seen;
+  std::set<string> checked;
+  string identity, hostKey, hostName;
+  Byte signing[64] = {};
+  uint64_t serial = 0;
   virtual void line(const string &, const string &) = 0;
   virtual void clear() = 0;
+  virtual ~Peer() {
+    sodium_memzero(seed, sizeof seed);
+    if (server != INVALID_SOCKET)
+      closesocket(server);
+    sodium_memzero(signing, sizeof signing);
+  }
   bool allowed(unsigned addr) {
     return privateIP(addr) && net.mask && ((addr ^ net.ip) & net.mask) == 0;
   }
@@ -116,9 +428,9 @@ struct Peer {
                sizeof one);
 #endif
     if (server != INVALID_SOCKET && asyncSocket(server)) {
-      for (unsigned p = 42700; p < 42800; p++) {
+      for (unsigned p = 42800; p < 42900; p++) {
         a.sin_port = htons(p);
-        if (!bind(server, (sockaddr *)&a, sizeof a) && !listen(server, 4)) {
+        if (!bind(server, (sockaddr *)&a, sizeof a) && !listen(server, 20)) {
           port = p;
           status = "Ready";
           return;
@@ -130,19 +442,99 @@ struct Peer {
     server = INVALID_SOCKET;
     status = "Cannot listen on this interface";
   }
-  void stop(string why = "Disconnected") {
-    if (fd != INVALID_SOCKET)
-      closesocket(fd);
-    fd = INVALID_SOCKET;
-    state = Idle;
-    in.clear();
-    out.clear();
+  string sign(const string &s) {
+    string sig(64, 0);
+    crypto_sign_detached(bytes(sig), nullptr, readBytes(s), s.size(), signing);
+    return sig;
+  }
+  void init(string me, bool room, bool host) {
+    name = me;
+    group = room;
+    hosting = host;
+    identity.resize(32);
+    if (!seeded) {
+      randombytes_buf(seed, sizeof seed);
+      seeded = true;
+    }
+    Byte localSeed[32];
+    crypto_generichash(localSeed, sizeof localSeed, readBytes(me), me.size(),
+                       seed, sizeof seed);
+    crypto_sign_seed_keypair(bytes(identity), signing, localSeed);
+    sodium_memzero(localSeed, sizeof localSeed);
+    if (group)
+      mls.p = room_new(signing, readBytes(name), name.size());
+    if (host) {
+      hostKey = identity;
+      hostName = me;
+      roster[me] = identity;
+    }
+  }
+  string fingerprint(const string &who, const string &k) const {
+    string input = "Wirelabs identity 1/" + k + who;
+    string digest(16, 0);
+    crypto_generichash(bytes(digest), 16, readBytes(input), input.size(),
+                       nullptr, 0);
+    return hex(digest);
+  }
+  string code(const string &who) const {
+    auto it = roster.find(who);
+    if (it == roster.end())
+      return "";
+    return fingerprint(who, it->second);
+  }
+  bool verify(const string &who, const string &value) {
+    if (!roster.count(who) || who == name || lower(value) != code(who))
+      return false;
+    pins[who] = roster.at(who);
+    if (checked.insert(who).second && !group)
+      links.front()->put("V");
+    status = "Verified " + who;
+    return true;
+  }
+  void stop(const string &why = "Disconnected") {
+    for (auto &l : links)
+      l->bye();
+    links.clear();
+    mls.reset();
+    changing = locked = strict = false;
+    retries = 0;
+    retryName.clear();
+    retryIP.clear();
+    roster.clear();
+    seen.clear();
+    bool uncertain = !pendingMessages.empty();
+    pendingMessages.clear();
+    mutual = false;
+    checked.clear();
+
+    serial = 0;
+    sodium_memzero(signing, sizeof signing);
+    identity.clear();
+    hostKey.clear();
+    hostName.clear();
+    name.clear();
     other.clear();
     ip.clear();
+    group = hosting = false;
+    state = Idle;
     clear();
-    status = why;
+    status = uncertain ? why + " Delivery unconfirmed." : why;
   }
-  void dial(string target, string me) {
+  void host(const string &me, bool require = false) {
+    if (state != Idle || !port || !nick(me)) {
+      status = "Choose a valid nickname and local address";
+      return;
+    }
+    init(me, true, true);
+    strict = require;
+    if (!mls.apply('H', ""))
+      return stop("MLS initialization failed");
+    state = Chat;
+    status = "Hosting group. Share your local address.";
+  }
+  void dial(const string &target, const string &me, bool room = false) {
+    if (state != Idle)
+      return;
     unsigned a, b, c, d, p;
     char extra;
     if (!nick(me)) {
@@ -169,119 +561,465 @@ struct Peer {
     sockaddr_in local = {};
     local.sin_family = AF_INET;
     local.sin_addr.s_addr = htonl(net.ip);
-    fd = socket(AF_INET, SOCK_STREAM, 0);
+    SOCKET fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd == INVALID_SOCKET || !asyncSocket(fd) ||
         bind(fd, (sockaddr *)&local, sizeof local) ||
-        (connect(fd, (sockaddr *)&remote, sizeof remote) && !pending()))
-      return stop("Connection failed");
-    name = me;
-    state = Dial;
-    ip = target;
-    status = "Connecting...";
-    deadline = time(NULL) + 10;
-  }
-  void chat() {
-    state = Chat;
-    status = "Chat with " + other + "  /  " + ip;
-  }
-  void approve(string me) {
-    if (state != Ask)
-      return;
-    if (!nick(me)) {
-      status = "Enter your nickname to accept";
+        (connect(fd, (sockaddr *)&remote, sizeof remote) && !pending())) {
+      if (fd != INVALID_SOCKET)
+        closesocket(fd);
+      status = "Connection failed";
       return;
     }
-    name = me;
-    out = "OK " + me + "\n";
-    chat();
+    init(me, room, false);
+    links.emplace_back(new Link(fd, true, target));
+    ip = target;
+    state = Joining;
+    status = "Connecting...";
   }
-  bool say(string s) {
-    if (state != Chat || !plain(s) || out.size() > 16000)
+  Link *request() {
+    for (auto &l : links)
+      if (l->phase == Link::Pending && !l->dead)
+        return l.get();
+    return nullptr;
+  }
+  bool occupied(const string &who, const string &pk) {
+    for (auto &m : roster)
+      if (lower(m.first) == lower(who) || m.second == pk)
+        return true;
+    return false;
+  }
+  void rosterUpdate() {
+    string update = string("R") + char(locked) + char(strict);
+    for (auto &m : roster)
+      update += char(m.first.size()) + m.first + m.second;
+    for (auto &l : links)
+      if (l->phase == Link::Live)
+        l->put(update);
+  }
+  void approve(const string &me, const string &proof = "") {
+    Link *l = request();
+    if (!l)
+      return;
+    if (state == Ask) {
+      if (!nick(me) || lower(me) == lower(l->user)) {
+        status = "Choose a valid, different nickname";
+        return;
+      }
+      init(me, false, true);
+    }
+    if (!hosting || locked || roster.size() >= 15 ||
+        occupied(l->user, l->key)) {
+      l->dead = true;
+      return;
+    }
+    string welcome;
+    if (group) {
+      if (strict && !(proof.empty() && pins.count(l->user) && pins.at(l->user) == l->key) && lower(proof) != fingerprint(l->user, l->key)) {
+        status = "Verification required";
+        return;
+      }
+      string result;
+      string member = l->key + l->user;
+      if (!mls.run('A', char(member.size()) + member + l->package, result) ||
+          result.size() < 3) {
+        l->dead = true;
+        status = "Invalid MLS invitation";
+        return;
+      }
+      unsigned len = 256 * (Byte)result[0] + (Byte)result[1];
+      welcome = result.substr(2 + len);
+      for (auto &peer : links)
+        if (peer->phase == Link::Live)
+          peer->put("C" + result.substr(2, len));
+      finishPending("membership changed");
+      if (strict) {
+        pins[l->user] = l->key;
+        checked.insert(l->user);
+      }
+    }
+    string intro = string(group ? "G" : "D") + identity + name;
+    l->put("A" + sign(l->context + "accept" + intro) + intro);
+    if (group) {
+      l->put("W" + welcome);
+      event(l->user + " joined");
+    }
+    roster[l->user] = l->key;
+    l->heard = time(nullptr);
+    l->phase = Link::Live;
+    state = Chat;
+    other = l->user;
+    rosterUpdate();
+    status = other + " joined. Compare identity codes.";
+    restoreTrust();
+  }
+  void decline() {
+    if (state == Ask)
+      stop("Declined");
+    else if (auto l = request()) {
+      l->dead = true;
+      status = "Request declined";
+    }
+  }
+  bool update(const string &s) {
+    std::map<string, string> fresh;
+    std::set<string> keys, nicks;
+    if (s.size() < 3 || (Byte)s[1] > 1 || (Byte)s[2] > 1 ||
+        (!group && (s[1] || s[2])) || (state == Chat && strict != bool(s[2])))
       return false;
-    out += "M " + s + "\n";
-    line(name, s);
+    locked = s[1];
+    strict = s[2];
+    for (size_t i = 3; i < s.size();) {
+      unsigned n = (Byte)s[i++];
+      if (i + n + 32 > s.size() || fresh.size() >= 15)
+        return false;
+      string u = s.substr(i, n), k = s.substr(i + n, 32);
+      i += n + 32;
+      if (!nick(u) || !keys.insert(k).second ||
+          !nicks.insert(lower(u)).second)
+        return false;
+      if (roster.count(u) && roster.at(u) != k)
+        return false;
+      fresh[u] = k;
+    }
+    if (fresh.size() < 2 || (!group && fresh.size() != 2) ||
+        fresh[name] != identity || fresh[hostName] != hostKey)
+      return false;
+    if (group) {
+      string ids;
+      if (!mls.run('R', "", ids))
+        return false;
+      size_t count = 0;
+      for (size_t i = 0; i < ids.size();) {
+        unsigned len = (Byte)ids[i++];
+        if (len <= 32 || i + len > ids.size())
+          return false;
+        string u = ids.substr(i + 32, len - 32);
+        if (!fresh.count(u) || fresh.at(u) != ids.substr(i, 32))
+          return false;
+        i += len;
+        ++count;
+      }
+      if (count != fresh.size())
+        return false;
+      for (auto &m : fresh)
+        if (!roster.count(m.first) && state == Chat)
+          event(m.first + " joined");
+    }
+    for (auto &m : roster)
+      if (!fresh.count(m.first)) {
+        event(m.first + " left");
+        seen.erase(m.second);
+        checked.erase(m.first);
+        if (keys.count(m.second))
+          return false;
+      }
+    roster.swap(fresh);
+    changing = false;
+    retries = 0;
+    state = Chat;
+    status = "Encrypted. Compare identity codes in Verify.";
+    restoreTrust();
     return true;
   }
-  void parse(string s) {
-    if (state == Hello && s.substr(0, 4) == "DM1 " && nick(s.substr(4))) {
-      other = s.substr(4);
-      state = Ask;
-      status = other + " (" + ip + ") wants to chat";
-      deadline = time(NULL) + 60;
-    } else if (state == Wait && s.substr(0, 3) == "OK " && nick(s.substr(3))) {
-      other = s.substr(3);
-      chat();
-    } else if (state == Chat && s.substr(0, 2) == "M " && plain(s.substr(2)))
-      line(other, s.substr(2));
-    else
-      stop("Invalid message");
+  string scope() const {
+    return group ? "WLA3/group/" + hostKey : "WLA3/dm/" + links.front()->context;
+  }
+  bool say(const string &text) {
+    auto fail = [&](const string &why) { status = why; return false; };
+    if (state != Chat || roster.size() < 2) return fail("Waiting for another member.");
+    if (!plain(text)) return fail("Enter 1-1000 printable characters.");
+    if (!ready()) return fail("Verification or group update pending.");
+    if (!sendRate.allow(8)) return fail("Slow down. Limit is 8 messages per second.");
+    for (auto &l : links)
+      if (l->phase == Link::Live && (l->dead || l->output.size() > 120000))
+        return fail("Connection busy. Try again.");
+    string body = counter(++serial) + char(name.size()) + name + text;
+    string packet = "M" + sign(scope() + body) + body;
+    if (group) {
+      string enc;
+      if (!mls.run('E', packet, enc))
+        return fail("Group encryption failed. Rejoin the group.");
+      packet = "Z" + enc;
+    }
+    for (auto &l : links)
+      if (l->phase == Link::Live)
+        l->put(packet);
+    auto &receipt = pendingMessages[serial];
+    receipt.until = time(nullptr) + 15;
+    for (auto &m : roster)
+      if (m.first != name) receipt.waiting.insert(m.second);
+    line(name, text);
+    status = "Awaiting delivery confirmation";
+    return true;
+  }
+  bool parse(Link &l, const string &wire) {
+    if (!l.traffic.allow(group ? (l.client ? 2400 : 180) : 32))
+      return false;
+    l.heard = time(nullptr);
+    string s = wire;
+    if (!group && state == Chat && l.phase == Link::Live && s == "V") {
+      mutual = true;
+      status = "Peer verified your identity.";
+      return true;
+    }
+    if (l.phase == Link::Live && s == "P")
+      return true;
+    if (l.phase == Link::Live && s == "X")
+      return false;
+    if (l.phase == Link::Live && l.client && group) {
+      if (s[0] == 'W' && state == Joining)
+        return mls.apply('W', s.substr(1));
+      if (s[0] == 'C' && state == Chat && !changing) {
+        finishPending("membership changed");
+        changing = true;
+        return mls.apply('C', s.substr(1));
+      }
+    }
+    if (l.phase == Link::Request && group) {
+      if (s.size() < 3 || s[0] != 'J')
+        return false;
+      unsigned n = (Byte)s[1];
+      if (n < 99 || n > 122 || s.size() <= n + 2)
+        return false;
+      l.package = s.substr(n + 2);
+      s = s.substr(2, n);
+    }
+
+    if (l.phase == Link::Request || l.phase == Link::Waiting) {
+      bool client = l.client;
+      if (s.size() < 99 || s.size() > 122 || s[0] != (client ? 'A' : 'Q'))
+        return false;
+      string intro = s.substr(65), u = intro.substr(33),
+             k = intro.substr(1, 32);
+      if (!nick(u) || intro[0] != (group ? 'G' : 'D') || occupied(u, k) ||
+          lower(name) == lower(u) || k == identity)
+        return false;
+      if (!validSig(k, s.substr(1, 64),
+                    l.context + (client ? "accept" : "request") + intro))
+        return false;
+      l.user = u;
+      l.key = k;
+      if (client) {
+        hostKey = k;
+        hostName = other = u;
+        l.phase = Link::Live;
+        l.until = time(nullptr) + 10;
+      } else {
+        if (locked || roster.size() >= 15)
+          return false;
+        l.phase = Link::Pending;
+        l.until = time(nullptr) + 120;
+        if (!group) {
+          state = Ask;
+          other = u;
+          ip = l.ip;
+          status = "Incoming direct chat";
+        }
+      }
+      return true;
+    }
+    if (l.phase != Link::Live)
+      return false;
+    if (l.client && s[0] == 'R')
+      return update(s);
+    string sender;
+    if (group) {
+      if (changing || s[0] != 'Z' || state != Chat)
+        return false;
+      string dec;
+      if (!mls.run('M', s.substr(1), dec))
+        return false;
+      if (dec.empty())
+        return true;
+      if (dec.size() < 33)
+        return false;
+      sender = dec.substr(0, 32);
+      s = dec.substr(32);
+    }
+    if (state == Chat && s.size() == 41 && s[0] == 'Y') {
+      // MLS authenticates the sender; direct receipts use the live stream.
+      if (!group) sender = l.key;
+      if (!l.client && sender != l.key) return false;
+      if (s.substr(1,32) == identity) {
+        uint64_t id = 0;
+        for (int i=33; i<41; ++i) id = (id << 8) | (Byte)s[i];
+        auto it = pendingMessages.find(id);
+        if (it != pendingMessages.end() && it->second.waiting.erase(sender)
+            && it->second.waiting.empty()) {
+          pendingMessages.erase(it);
+          status = "Delivered #" + std::to_string(id);
+          event(status);
+        }
+      }
+      if (hosting && group) {
+        for (auto &peer : links)
+          if (peer.get() != &l && peer->phase == Link::Live)
+            peer->put(wire);
+      }
+      return true;
+    }
+    if (!group && !ready()) return false;
+    if (state != Chat || s[0] != 'M' || s.size() < 76)
+      return false;
+    string body = s.substr(65);
+    unsigned n = (Byte)body[8];
+    if (n + 9 >= body.size())
+      return false;
+    string who = body.substr(9, n), text = body.substr(n + 9);
+    if (!plain(text) || !roster.count(who) || who == name ||
+        (!l.client && who != l.user))
+      return false;
+    if (group && sender != roster.at(who))
+      return false;
+    if (!validSig(roster.at(who), s.substr(1, 64), scope() + body))
+      return false;
+    uint64_t seq = 0;
+    for (int i = 0; i < 8; i++)
+      seq = seq * 256 + (Byte)body[i];
+    if (seq <= seen[roster.at(who)])
+      return false;
+    seen[roster.at(who)] = seq;
+    if (strict && !checked.count(who))
+      return true;
+    line(who, text);
+    string ack = "Y" + roster.at(who) + counter(seq);
+    if (group) {
+      string enc;
+      if (!mls.run('E', ack, enc)) return false;
+      ack = "Z" + enc;
+    }
+    for (auto &peer : links)
+      if (peer->phase == Link::Live) peer->put(ack);
+    if (hosting && group)
+      for (auto &peer : links)
+        if (peer.get() != &l && peer->phase == Link::Live)
+          peer->put(wire);
+    return true;
+  }
+  bool step(Link &l) {
+    if (l.phase == Link::Live && !l.dead) {
+      auto now = time(nullptr);
+      if (now - l.heard > 22) {
+        l.lost = true;
+        return false;
+      }
+      if (now - l.ping >= 6) {
+        l.ping = now;
+        l.put("P");
+      }
+    }
+    if (!l.pump())
+      return false;
+    if (l.phase == Link::Connecting)
+      return true;
+    if (l.phase == Link::Keys) {
+      if (l.input.size() < 36)
+        return true;
+      if (!l.handshake())
+        return false;
+      if (l.client) {
+        string intro = string(group ? "G" : "D") + identity + name;
+        string q = "Q" + sign(l.context + "request" + intro) + intro;
+        if (group) {
+          string package;
+          if (!mls.run('K', "", package))
+            return false;
+          q = string("J") + char(q.size()) + q + package;
+        }
+        l.put(q);
+        status = "Waiting for approval...";
+      }
+    }
+    if (l.client && state == Joining && time(nullptr) > l.until)
+      return false;
+    for (int i = 0; i < 128; i++) {
+      string s;
+      int r = l.pull(s);
+      if (!r)
+        return true;
+      bool valid = r > 0 && parse(l, s);
+      if (!s.empty())
+        sodium_memzero(bytes(s), s.size());
+      if (!valid)
+        return false;
+    }
+    return true;
   }
   void tick() {
+    while (!pendingMessages.empty() && pendingMessages.begin()->second.until <= time(nullptr)) {
+      status = "Delivery unconfirmed #" + std::to_string(pendingMessages.begin()->first);
+      event(status);
+      pendingMessages.erase(pendingMessages.begin());
+    }
+    if (state == Retry && time(nullptr) >= retryAt) {
+      state = Idle;
+      dial(retryIP, retryName, retryGroup);
+      if (state == Idle)
+        stop("Reconnect failed");
+      return;
+    }
+
     if (server != INVALID_SOCKET) {
       sockaddr_in a = {};
       Len len = sizeof a;
       SOCKET s = accept(server, (sockaddr *)&a, &len);
       if (s != INVALID_SOCKET) {
-        if (state != Idle || !allowed(ntohl(a.sin_addr.s_addr)) ||
-            !asyncSocket(s))
+        if (!attempts.allow(24) || locked ||
+            !allowed(ntohl(a.sin_addr.s_addr)) || !asyncSocket(s) ||
+            !((state == Idle && links.empty()) ||
+              (hosting && group && roster.size() < 15 && links.size() < 18)))
           closesocket(s);
-        else {
-          fd = s;
-          state = Hello;
-          ip = inet_ntoa(a.sin_addr);
-          deadline = time(NULL) + 5;
-          status = "Incoming connection...";
-        }
+        else
+          links.emplace_back(new Link(s, false, inet_ntoa(a.sin_addr)));
       }
     }
-    if (state == Idle)
-      return;
-    if (state != Chat && time(NULL) > deadline)
-      return stop("Request timed out");
-    if (state == Dial) {
-      fd_set w, e;
-      FD_ZERO(&w);
-      FD_ZERO(&e);
-      FD_SET(fd, &w);
-      FD_SET(fd, &e);
-      timeval tv = {};
-      int r = select((int)fd + 1, NULL, &w, &e, &tv);
-      if (!r)
+    for (auto it = links.begin(); it != links.end();) {
+      Link &l = **it;
+      if (step(l)) {
+        ++it;
+        continue;
+      }
+      if (!hosting && l.client && retries < 3 &&
+          ((state == Chat && l.lost) ||
+           (state == Joining && retries && l.phase == Link::Connecting))) {
+        auto addr = ip, me = name;
+        bool room = group;
+        unsigned n = retries + 1;
+        stop("Connection lost. Reconnecting...");
+        retryIP = addr;
+        retryName = me;
+        retryGroup = room;
+        retries = n;
+        retryAt = time(nullptr) + 2 * n;
+        state = Retry;
         return;
-      int err = 0;
-      Len len = sizeof err;
-      if (r < 0 || FD_ISSET(fd, &e) ||
-          getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&err, &len) || err)
-        return stop("Connection failed");
-      state = Wait;
-      deadline = time(NULL) + 65;
-      status = "Waiting for acceptance...";
-      out = "DM1 " + name + "\n";
+      }
+      if (!hosting || !group) {
+        if (state == Chat) return stop(l.lost ? "Connection lost." : "Chat closed or invalid data received.");
+        if (time(nullptr) > l.until) return stop("Connection or approval timed out.");
+        if (l.phase == Link::Connecting) return stop("Cannot connect. Check IP, port and firewall.");
+        if (l.phase == Link::Keys) return stop("Handshake failed. Both sides need Alpha 3.");
+        if (l.phase == Link::Pending) return stop("Request withdrawn.");
+        return stop("Join failed or declined. Check mode, nickname and room capacity.");
+      }
+      bool active = l.phase == Link::Live;
+      if (active) {
+        string commit;
+        if (!mls.run('D', l.key + l.user, commit))
+          return stop("Group closed: key update failed");
+        for (auto &peer : links)
+          if (peer.get() != &l && peer->phase == Link::Live)
+            peer->put("C" + commit);
+        finishPending("membership changed");
+        event(l.user + " left");
+        seen.erase(l.key);
+        checked.erase(l.user);
+        roster.erase(l.user);
+        status = l.user + " left";
+      }
+      it = links.erase(it);
+      if (active)
+        rosterUpdate();
     }
-    if (!out.empty()) {
-      int n = send(fd, out.data(), (int)out.size(), 0);
-      if (n > 0)
-        out.erase(0, n);
-      else if (!n || !pending())
-        return stop("Send failed");
-    }
-    char buf[2048];
-    int n = recv(fd, buf, sizeof buf, 0);
-    if (n < 0 && pending())
-      return;
-    if (n <= 0)
-      return stop(state == Wait ? "Declined, busy or disconnected"
-                                : "Connection closed");
-    in.append(buf, n);
-    size_t pos;
-    while ((pos = in.find('\n')) != string::npos) {
-      string s = in.substr(0, pos);
-      in.erase(0, pos + 1);
-      parse(s);
-      if (state == Idle)
-        return;
-    }
-    if (in.size() > 1002)
-      stop("Message too long");
   }
 };

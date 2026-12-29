@@ -1,40 +1,41 @@
-WIRELINE 1.0  /  LAN direct chat
+# Wirelabs 0.1-alpha.3
 
-Final release. No updates or patches will ever be pushed, including security fixes.
+A private, experimental LAN messenger based on Wireline. No accounts, passwords, internet service, message logs or notification sounds. All peers must use Alpha 3. There is no plaintext or earlier version fallback.
 
-Windows: extract and open Wireline.exe. 32-bit x86 build targeting XP and
-later. Tested on Windows XP SP3 (x86) and Windows 7 SP1.
-Linux: extract and run ./wireline (chmod +x wireline if needed).
-Built on Debian 13 x86-64 with glibc. Requires X11 or XWayland, standard X
-libraries and fontconfig. For musl, 32-bit or older systems build locally.
+## Run
 
-Both people enter a nickname (1-24 ASCII letters, digits, dots, - or _).
-Pick your LAN adapter if more than one is shown. Share the address shown
-beside Your IP. Only one person enters the other's IP:port and presses
-Connect. The recipient clicks Accept or Decline. Requests expire in 60s.
-Press Enter or Send to chat. Printable ASCII only, max 1000 characters.
-Disconnect clears both screens once the connection closes. No log files.
-A network outage may take time to detect. Local echo doesn't confirm receipt.
+Windows 7 or newer (32-bit x86 build, untested on Windows). Run the downloaded EXE. This version cannot run on XP.
 
-Trusted LAN only. Plaintext TCP, no identity verification. The app binds to
-one private or link-local IPv4 interface on TCP 42700-42799 and checks the
-subnet. Allow the displayed port only on your private network. No forwarding.
-127.0.0.1 means same-machine testing only. Restart after network changes.
-No secure erasure guarantee for RAM, clipboard, OS swap or crash dumps.
+Linux x86-64 with glibc 2.39 or later, X11 or XWayland and standard X libraries. Make the standalone binary executable and launch it, or install the Debian package for a menu shortcut. Built on Debian 13. Void glibc is a testing target. No musl build.
 
-Source build on Linux with g++ and FLTK development files (1.3 tested):
-  g++ -std=c++11 -Os $(fltk-config --cxxflags) main.cpp $(fltk-config --ldflags) -o wireline
-Debian packages: g++ libfltk1.3-dev
-Void packages: base-devel fltk-devel
-Test on Linux: g++ -std=c++11 test.cpp -o test && ./test
+1. Choose a nickname (1 to 24 ASCII letters, digits, dots, hyphens or underscores). Messages support up to 1,000 Unicode characters in UTF-8. Fonts determine which characters render.
+2. Choose your LAN adapter if necessary. Click Copy address to share your IP and TCP port with someone on the same private IPv4 subnet. TCP ports 42800 through 42899 are used. Allow only the displayed port on your trusted network. No port forwarding. A loopback address works for tests on one PC only.
+3. For a DM, both people select Direct chat. One enters the other person's address and clicks Connect. The recipient accepts or declines.
+4. For a group, select Host group or Verified host and click Host. Everyone else selects Join group and enters the host address. The host approves each request. The 15-person limit includes the host.
+5. Enter sends. Disconnect clears your conversation. The host leaving ends a group. No offline delivery. Match each queued number with its Delivered line. A receipt means each recipient app accepted the message. It does not mean everyone read it. Missing receipts after 15 seconds, roster changes and disconnects leave delivery unconfirmed. Check with recipients before resending. Messages are never automatically resent to a different roster.
 
-Windows cross-build with i686 MinGW-w64 GCC 12 win32 and FLTK 1.3.8:
-In the unpacked FLTK source tree:
-  ./configure --host=i686-w64-mingw32 --disable-gl
-  make -C src ../lib/libfltk.a
-In this source folder set F to that tree, then run:
-  i686-w64-mingw32-windres Wireline.rc -O coff -o icon.o
-  i686-w64-mingw32-g++ -std=c++11 -Os -static -s -mwindows -D_WIN32_WINNT=0x0501 -I"$F" main.cpp icon.o "$F/lib/libfltk.a" -lws2_32 -liphlpapi -lole32 -luuid -lcomctl32 -lgdi32 -lcomdlg32 -lwinspool -o Wireline.exe
+## Verification and controls
 
-Includes FLTK (https://www.fltk.org/). See FLTK-LICENSE.txt.
-Linux menu icon: run sh install-menu.sh in the extracted folder to install for your user.
+Connections use fresh transport keys. Your signing identity for a given nickname and verified name/key pairs stay in memory until you quit. A different key needs fresh verification. Compare the 32-character codes in person or over an independently trusted channel. Open Verify, select a member and enter that person's code. Repeat in both directions. A verified label applies only to messages received after verification. Stop if a code does not match. Nicknames are unique within a room ignoring case. They are not permanent identities.
+
+In Verified host mode, every applicant must give the host their joining code using Copy my code. The host enters that code before accepting. Members use Verify to check every other current member before sending. Messages from unchecked identities are suppressed locally in this mode and are not replayed. Verify new members when they join. Ordinary groups allow messaging before verification. DMs require verification on both sides. A previously verified group applicant with a matching key can be accepted with the code field left blank.
+
+Use Hide members or Show members to toggle the sidebar. [+] marks a checked member. The host can select someone and press Remove. Lock blocks new connections, including pending requests. Removal is not a permanent ban. Keep the group locked or decline later requests. No password is used.
+
+After an unexpected network loss, the connecting side retries with a fresh session and requires new approval. Matching verified identities retain verification while the app stays open. Up to three attempts, no history restored. A heartbeat runs every six seconds with a roughly 22-second timeout. Intentional disconnects send a best-effort close notice. There is an eight-message-per-second local send limit and an inbound per-link flood limit.
+
+## Security boundaries
+
+Use test data. No independent security audit has been completed. A home LAN can still contain compromised devices. Verify identities before sharing anything private. IP addresses, timing and traffic sizes are visible. A participant can always copy messages.
+
+Direct connections use libsodium crypto_kx and XChaCha20-Poly1305 secretstream. Ed25519 signatures bind each in-memory identity to the connection and messages. The verification code covers the signing key and nickname. Group messages also use MLS via mls-rs with RustCrypto, with fresh epochs on additions and removals. The host is a member and can read all group messages. It relays the same MLS ciphertext to other members, controls admission and ordering, and can suppress delivery. The app checks the advertised roster against MLS credentials. Verification is local and cannot force modified clients to follow the UI policy.
+
+Session and stream keys are cleared on teardown, the current transcript is overwritten on disconnect, and MLS state is dropped. Copies can remain in OS memory, swap, clipboard, GUI buffers or crash dumps. No guarantee of forensic erasure.
+
+## Source builds
+
+The source archive includes Cargo.lock. Initial development builds need toolchains and dependencies. Runtime uses no internet services. On Linux install Rust 1.92, g++, FLTK 1.3 development files and libsodium development files. Run sh build-linux.sh. The packaged builds use FLTK 1.3.11 and libsodium 1.0.23 linked statically.
+
+For Windows use an i686 MinGW-w64 toolchain and Rust with rust-src and support for Cargo build-std. Build FLTK and libsodium for that toolchain first. Set F to the FLTK source tree and S to the libsodium src/libsodium directory. Run sh build-windows.sh with a nightly Cargo supporting the i686-win7-windows-gnu target. The alpha was cross-built using Rust 1.92 with build-std enabled.
+
+Wirelabs is derived from Wireline. GPL-3.0-only. See LICENSE, FLTK-LICENSE.txt, SODIUM-LICENSE.txt and THIRD-PARTY.txt.
