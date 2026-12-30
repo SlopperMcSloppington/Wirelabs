@@ -19,6 +19,11 @@ struct T : Peer {
 int main() {
   signal(SIGPIPE, SIG_IGN);
   CHECK(sodium_init() >= 0);
+  MessageBudget rate;
+  auto now = rate.last;
+  for (int i = 0; i < 8; ++i) CHECK(rate.allow(now));
+  CHECK(!rate.allow(now + std::chrono::milliseconds(124)));
+  CHECK(rate.allow(now + std::chrono::milliseconds(125)));
   T p[17];
   for (auto &t : p) {
     t.start(t.net);
@@ -129,6 +134,7 @@ int main() {
   pump();
   for (int i = 0; i < 15; i++)
     CHECK(p[i].pendingMessages.empty() && p[i].events.find("Delivered") != string::npos);
+  CHECK(h.tickets.empty());
   p[15].dial(h.address(), "Extra", true);
   pump();
   CHECK(p[15].state == Peer::Idle && !h.request());
@@ -214,8 +220,30 @@ int main() {
   CHECK(sent <= 8);
   pump();
   CHECK(h.roster.size() == 2);
-  h.stop();
-  pump();
-  CHECK(a.state == Peer::Idle);
+  for (int changed = 0; changed < 2; ++changed) {
+    a.links.front()->heard = time(nullptr) - 25;
+    pump();
+    CHECK(a.state == Peer::Retry && a.expectedStrict);
+    h.stop();
+    if (changed) h.seeded = false;
+    h.host("Owner", changed != 0);
+    a.retryAt = 0;
+    pump();
+    CHECK(h.request());
+    h.approve("Owner", a.fingerprint(a.name, a.identity));
+    pump();
+    CHECK(a.state == Peer::Idle);
+    CHECK(a.status.find("Reconnect blocked") == 0);
+    CHECK(!a.say("blocked"));
+    h.stop();
+    if (!changed) {
+      h.host("Owner", true);
+      a.dial(h.address(), "Hugo", true);
+      pump();
+      h.approve("Owner", a.fingerprint(a.name, a.identity));
+      pump();
+      CHECK(a.ready());
+    }
+  }
   puts("PASS");
 }

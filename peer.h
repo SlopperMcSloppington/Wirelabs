@@ -18,6 +18,7 @@ typedef socklen_t Len;
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <chrono>
 #include <string>
 #include <vector>
 using std::string;
@@ -181,7 +182,25 @@ struct Rate {
     return ++count <= limit;
   }
 };
+struct MessageBudget {
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point last = Clock::now();
+  double tokens = 8;
+  bool allow(Clock::time_point now = Clock::now()) {
+    tokens = std::min(8.0, tokens + 8 * std::chrono::duration<double>(now-last).count());
+    last = now;
+    if (tokens < 1) return false;
+    tokens -= 1;
+    return true;
+  }
+};
+inline string messageId(const string &wire) {
+  string id(32, 0);
+  crypto_generichash(bytes(id), id.size(), readBytes(wire), wire.size(), nullptr, 0);
+  return id;
+}
 struct Link {
+  MessageBudget incoming;
   string package;
   Rate traffic;
   time_t heard = time(nullptr), ping = time(nullptr);
@@ -279,7 +298,7 @@ struct Link {
         return false;
       }
     }
-    char b[8192];
+    char b[32768];
     int n = recv(fd, b, sizeof b, 0);
     if (n > 0)
       input.append(b, n);
@@ -287,7 +306,7 @@ struct Link {
       lost = true;
       return false;
     }
-    return input.size() <= 65536;
+    return input.size() <= 98304;
   }
   // Return 0 for a partial record, -1 on any authentication or framing error.
   int pull(string &s) {
@@ -324,7 +343,7 @@ struct Link {
 struct Peer {
   enum State { Idle, Joining, Ask, Chat, Retry };
   Room mls;
-  Rate sendRate;
+  MessageBudget sendRate;
   std::map<string, Rate> attempts;
   std::map<string, time_t> cooldown;
   // Incomplete handshakes and approval requests share a bounded queue.
@@ -358,7 +377,8 @@ struct Peer {
   bool locked = false, strict = false;
   unsigned retries = 0;
   time_t retryAt = 0;
-  string retryName, retryIP;
+  string retryName, retryIP, expectedKey, expectedName;
+  bool expectedStrict = false, identityMismatch = false;
   bool retryGroup = false;
   virtual void event(const string &) {}
   // Only keep identity continuity while this instance is open.
@@ -366,10 +386,13 @@ struct Peer {
   bool seeded = false, mutual = false;
   std::map<string,string> pins;
   struct Receipt {
+    string digest;
     std::set<string> waiting;
     time_t until;
   };
   std::map<uint64_t,Receipt> pendingMessages;
+  // A relay ticket permits one signed receipt per recipient of that packet.
+  std::map<string, Receipt> tickets;
   void restoreTrust() {
     for (auto &m : roster) {
       if (m.first == name || checked.count(m.first)) continue;
@@ -385,6 +408,7 @@ struct Peer {
     for (auto &p : pendingMessages)
       event("#" + std::to_string(p.first) + " unconfirmed: " + reason);
     pendingMessages.clear();
+    tickets.clear();
   }
   bool ready() const {
     return !changing && (group ? (!strict || checked.size()+1 == roster.size())
@@ -529,12 +553,16 @@ struct Peer {
     mls.reset();
     changing = locked = strict = false;
     retries = 0;
+    expectedKey.clear();
+    expectedName.clear();
+    expectedStrict = identityMismatch = false;
     retryName.clear();
     retryIP.clear();
     roster.clear();
     seen.clear();
     bool uncertain = !pendingMessages.empty();
     pendingMessages.clear();
+    tickets.clear();
     mutual = false;
     checked.clear();
 
@@ -701,6 +729,10 @@ struct Peer {
     if (s.size() < 3 || (Byte)s[1] > 1 || (Byte)s[2] > 1 ||
         (!group && (s[1] || s[2])) || (state == Chat && strict != bool(s[2])))
       return false;
+    if (retries && bool(s[2]) != expectedStrict) {
+      identityMismatch = true;
+      return false;
+    }
     locked = s[1];
     strict = s[2];
     for (size_t i = 3; i < s.size();) {
@@ -764,7 +796,7 @@ struct Peer {
     if (state != Chat || roster.size() < 2) return fail("Waiting for another member.");
     if (!plain(text)) return fail("Enter 1-1000 printable characters.");
     if (!ready()) return fail("Verification or group update pending.");
-    if (!sendRate.allow(8)) return fail("Slow down. Limit is 8 messages per second.");
+    if (!sendRate.allow()) return fail("Slow down. Limit is 8 messages per second.");
     for (auto &l : links)
       if (l->phase == Link::Live && (l->dead || l->output.size() > 120000))
         return fail("Connection busy. Try again.");
@@ -783,6 +815,7 @@ struct Peer {
         if (l->phase == Link::Live) l->put(packet);
     }
     auto &receipt = pendingMessages[serial];
+    receipt.digest = messageId(packet);
     receipt.until = time(nullptr) + 15;
     for (auto &m : roster)
       if (m.first != name) receipt.waiting.insert(m.second);
@@ -842,6 +875,10 @@ struct Peer {
       l.user = u;
       l.key = k;
       if (client) {
+        if (retries && (k != expectedKey || u != expectedName)) {
+          identityMismatch = true;
+          return false;
+        }
         hostKey = k;
         hostName = other = u;
         l.phase = Link::Live;
@@ -864,6 +901,34 @@ struct Peer {
       return false;
     if (l.client && s[0] == 'R')
       return update(s);
+    if (state == Chat && s[0] == 'Y') {
+      if (changing || s.size() != 161) return false;
+      const string from = s.substr(1,32), to = s.substr(33,32), id = s.substr(65,32);
+      if ((!l.client && from != l.key) || from == to ||
+          !validSig(from, s.substr(97), "Wirelabs receipt 0.2/" + s.substr(1,96)))
+        return false;
+      if (to == identity) {
+        for (auto it = pendingMessages.begin(); it != pendingMessages.end(); ++it) {
+          auto &receipt = it->second;
+          if (receipt.digest != id) continue;
+          if (receipt.waiting.erase(from) && receipt.waiting.empty()) {
+            status = "Delivered #" + std::to_string(it->first);
+            pendingMessages.erase(it);
+            event(status);
+          }
+          break;
+        }
+      } else if (hosting && group) {
+        auto ticket = tickets.find(id);
+        if (ticket == tickets.end() || ticket->second.digest != to ||
+            ticket->second.until <= time(nullptr) || !ticket->second.waiting.erase(from))
+          return true;
+        for (auto &peer : links)
+          if (peer->phase == Link::Live && peer->key == to) peer->put(wire);
+        if (ticket->second.waiting.empty()) tickets.erase(ticket);
+      }
+      return true;
+    }
     string sender;
     if (group) {
       if (changing || s[0] != 'Z' || state != Chat)
@@ -877,28 +942,6 @@ struct Peer {
         return false;
       sender = dec.substr(0, 32);
       s = dec.substr(32);
-    }
-    if (state == Chat && s.size() == 41 && s[0] == 'Y') {
-      // MLS authenticates the sender; direct receipts use the live stream.
-      if (!group) sender = l.key;
-      if (!l.client && sender != l.key) return false;
-      if (s.substr(1,32) == identity) {
-        uint64_t id = 0;
-        for (int i=33; i<41; ++i) id = (id << 8) | (Byte)s[i];
-        auto it = pendingMessages.find(id);
-        if (it != pendingMessages.end() && it->second.waiting.erase(sender)
-            && it->second.waiting.empty()) {
-          pendingMessages.erase(it);
-          status = "Delivered #" + std::to_string(id);
-          event(status);
-        }
-      }
-      if (hosting && group) {
-        for (auto &peer : links)
-          if (peer.get() != &l && peer->phase == Link::Live)
-            peer->put(wire);
-      }
-      return true;
     }
     if (!group && !ready()) return false;
     if (state != Chat || s[0] != 'M' || s.size() < 76)
@@ -920,22 +963,25 @@ struct Peer {
       seq = seq * 256 + (Byte)body[i];
     if (seq <= seen[roster.at(who)])
       return false;
+    if ((!group || hosting) && !l.incoming.allow()) return false;
     seen[roster.at(who)] = seq;
     if (strict && !checked.count(who))
       return true;
     line(who, text);
-    string ack = "Y" + roster.at(who) + counter(seq);
-    if (group) {
-      string enc;
-      if (!mls.run('E', ack, enc)) return false;
-      ack = "Z" + enc;
+    const string id = messageId(wire);
+    const string data = identity + roster.at(who) + id;
+    l.put("Y" + data + sign("Wirelabs receipt 0.2/" + data));
+    if (hosting && group) {
+      Receipt ticket;
+      ticket.digest = sender;
+      ticket.until = time(nullptr) + 15;
+      for (auto &peer : links) {
+        if (peer.get() == &l || peer->phase != Link::Live || peer->dead) continue;
+        peer->put(wire);
+        ticket.waiting.insert(peer->key);
+      }
+      if (!ticket.waiting.empty()) tickets[id] = std::move(ticket);
     }
-    for (auto &peer : links)
-      if (peer->phase == Link::Live) peer->put(ack);
-    if (hosting && group)
-      for (auto &peer : links)
-        if (peer.get() != &l && peer->phase == Link::Live)
-          peer->put(wire);
     return true;
   }
   bool step(Link &l) {
@@ -988,6 +1034,8 @@ struct Peer {
     return true;
   }
   void tick() {
+    for (auto it = tickets.begin(); it != tickets.end(); )
+      if (it->second.until <= time(nullptr)) it = tickets.erase(it); else ++it;
     while (!pendingMessages.empty() && pendingMessages.begin()->second.until <= time(nullptr)) {
       status = "Delivery unconfirmed #" + std::to_string(pendingMessages.begin()->first);
       event(status);
@@ -1022,6 +1070,8 @@ struct Peer {
         ++it;
         continue;
       }
+      if (identityMismatch)
+        return stop("Reconnect blocked. Host or verification mode changed.");
       if (!l.client && l.phase != Link::Live) {
         if (time(nullptr) >= l.until)
           cooldown[l.ip] = time(nullptr) + 10;
@@ -1033,8 +1083,14 @@ struct Peer {
            (state == Joining && retries && l.phase == Link::Connecting))) {
         auto addr = ip, me = name;
         bool room = group;
+        string originalKey = retries ? expectedKey : hostKey;
+        string originalName = retries ? expectedName : hostName;
+        bool originalStrict = retries ? expectedStrict : strict;
         unsigned n = retries + 1;
         stop("Connection lost. Reconnecting...");
+        expectedKey = originalKey;
+        expectedName = originalName;
+        expectedStrict = originalStrict;
         retryIP = addr;
         retryName = me;
         retryGroup = room;
