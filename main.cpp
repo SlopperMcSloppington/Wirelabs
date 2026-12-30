@@ -32,11 +32,11 @@ struct App : Peer {
       {fl_rgb_color(102, 111, 122), FL_HELVETICA, 14, 0},
       {fl_rgb_color(34, 91, 149), FL_HELVETICA_BOLD, 14, 0},
       {fl_rgb_color(58, 65, 72), FL_HELVETICA_BOLD, 14, 0}};
-  Fl_Double_Window win{700, 420, "Wirelabs  /  0.2.1"};
+  Fl_Double_Window win{700, 420, "Wirelabs  /  0.2.2"};
   Fl_Input user{74, 8, 163, 25, "Nickname "};
   Fl_Choice local{350, 8, 187, 25, "Local address "};
   Fl_Button copy{543, 8, 72, 25, "Copy IP"};
-  Fl_Button reserveBtn{618, 8, 74, 25, "Reserve"};
+  Fl_Button reserveBtn{618, 8, 74, 25, "Invite"};
   Fl_Button acceptDM{560, 392, 133, 24, "Accept DM"};
   Fl_Button declineDM{406, 392, 145, 24, "Decline DM"};
   Fl_Choice mode{397, 39, 140, 25};
@@ -57,22 +57,32 @@ struct App : Peer {
   Fl_Input proof{74, 39, 302, 25, "Code "};
   Fl_Button copyCode{397, 39, 140, 25, "Copy my code"};
   bool expanded = true;
-  string previous;
+  string displayedHost;
+  bool sidebarVisible = false, sidebarHost = false;
+  std::set<string> displayedChecks;
   int oldW = 0, oldH = 0;
   std::vector<string> labels;
   void event(const string &s) override { line("*", s); }
   void sidebar() {
     bool show = group && state == Chat && expanded;
     int w = win.w(), h = win.h();
-    string list = show ? (hosting ? "H" : "M") : "";
-    if (show)
-      for (auto &m : roster)
-        list += m.first + hex(m.second) + (checked.count(m.first) ? "!" : "?");
-    if (previous == list && oldW == w && oldH == h)
-      return;
+    // Compare displayed fields directly, without formatting public keys.
+    bool same = show == sidebarVisible && oldW == w && oldH == h;
+    if (same && !show) return;
+    if (same && displayedHost == hostName && sidebarHost == hosting && labels.size() == roster.size() &&
+        displayedChecks == checked) {
+      size_t i = 0;
+      for (const auto &m : roster)
+        if (labels[i++] != m.first) { same = false; break; }
+      if (same) return;
+    }
     oldW = w;
     oldH = h;
-    previous = list;
+    sidebarVisible = show;
+    sidebarHost = hosting;
+    displayedHost = show ? hostName : "";
+    displayedChecks.clear();
+    if (show) displayedChecks = checked;
     labels.clear();
     people.clear();
     if (show) {
@@ -231,6 +241,7 @@ struct App : Peer {
                     : status;
     if (live && !ask && !ready())
       text = changing ? "Updating group membership..." :
+             group && !hosting && !checked.count(hostName) ? "Open Verify and check the host code before sending." :
              group ? "Verify all members to enable sending." :
              checked.count(other) ? "Waiting for the other person to verify you." :
              status.find("Identity changed") == 0 ? status : "Open Verify and compare codes to enable direct messages.";
@@ -315,6 +326,7 @@ struct App : Peer {
               ? "Enter your nickname and the host's IP:port, then click Join."
               : "Enter a nickname. Share your address or connect to another "
                 "Wirelabs user.";
+      hint += "\nBefore receiving a connection, click Invite and enter the joining IP.";
       hint += "\nCompare codes in Verify before sharing private messages.";
       if (net.ip == 0x7f000001)
         hint += "\nNo LAN adapter found. Local testing only.";
@@ -324,7 +336,7 @@ struct App : Peer {
   }
   void action(Fl_Widget *w) {
     if (w == &reserveBtn) {
-      const char *addr = fl_input("Reserve one request for a LAN IPv4 address (90 seconds).");
+      const char *addr = fl_input("Allow one connection from this LAN IPv4 address (90 seconds).");
       if (addr && !reserve(addr)) status = "Enter an IPv4 address on this LAN.";
     } else if (w == &acceptDM && state == Idle && shown && shown == request()) {
       approve(user.value());
@@ -385,7 +397,7 @@ struct App : Peer {
     auto a = (App *)p;
     a->tick();
     a->refresh();
-    Fl::repeat_timeout(.05, timer, p);
+    Fl::repeat_timeout(a->state == Idle && a->links.empty() ? .10 : .05, timer, p);
   }
   App() {
     win.end();

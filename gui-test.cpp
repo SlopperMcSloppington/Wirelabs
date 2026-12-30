@@ -23,6 +23,7 @@ int main() {
   a.user.value("Host");
   b.user.value("Guest");
   b.target.value(a.address().c_str());
+  CHECK(a.reserve("127.0.0.1"));
   b.go.do_callback();
   pump();
   CHECK(a.request() && a.mode.active() && a.target.visible() && a.acceptDM.visible());
@@ -37,12 +38,16 @@ int main() {
     t->mode.value(2);
     t->mode.do_callback();
     t->target.value(a.address().c_str());
+    CHECK(a.reserve("127.0.0.1"));
     t->go.do_callback();
     pump();
     CHECK(a.request() && a.go.visible());
     a.go.do_callback();
     pump();
-    CHECK(t->state == Peer::Chat);
+    CHECK(t->state == Peer::Chat && !t->sendBtn.active());
+    CHECK(t->verify("Host", a.code("Host")));
+    t->refresh();
+    CHECK(t->sendBtn.active());
   }
   CHECK(c.verify("Hugo", b.code("Hugo")));
   c.refresh();

@@ -136,9 +136,6 @@ inline string counter(uint64_t n) {
   }
   return b;
 }
-inline string frame(const string &s) {
-  return string(1, char(s.size() >> 8)) + char(s.size()) + s;
-}
 inline bool validSig(const string &pk, const string &sig, const string &body) {
   return pk.size() == 32 && sig.size() == 64 &&
          !crypto_sign_verify_detached(readBytes(sig), readBytes(body),
@@ -151,18 +148,24 @@ void room_free(void *);
 }
 struct Room {
   void *p = nullptr;
+  std::vector<Byte> scratch;
   ~Room() { reset(); }
   void reset() {
+    std::vector<Byte>().swap(scratch);
     room_free(p);
     p = nullptr;
   }
   bool run(char op, const string &x, string &out) {
-    std::vector<Byte> b(64000);
-    int n = room_call(p, op, readBytes(x), x.size(), b.data(), b.size());
-    if (n < 0)
-      return false;
-    out.assign((char *)b.data(), n);
-    sodium_memzero(b.data(), b.size());
+    // The bridge writes exactly n bytes on success and none on error.
+    if (scratch.empty()) scratch.resize(64000);
+    int n = room_call(p, op, readBytes(x), x.size(), scratch.data(), scratch.size());
+    if (n < 0) return false;
+    struct Wipe {
+      Byte *data;
+      size_t size;
+      ~Wipe() { sodium_memzero(data, size); }
+    } wipe{scratch.data(), static_cast<size_t>(n)};
+    out.assign(reinterpret_cast<char *>(scratch.data()), wipe.size);
     return true;
   }
   bool apply(char op, const string &x) {
@@ -248,7 +251,7 @@ struct Link {
       : fd(s), client(dial), phase(dial ? Connecting : Keys),
         until(time(nullptr) + (dial ? 12 : 5)), ip(addr) {
     crypto_kx_keypair(bytes(pub), sk);
-    output = "W021" + pub;
+    output = "W022" + pub;
   }
   ~Link() {
     closesocket(fd);
@@ -259,10 +262,10 @@ struct Link {
   }
   bool handshake() {
     remote = input.substr(4, 32);
-    if (input.compare(0, 4, "W021") || remote == pub)
+    if (input.compare(0, 4, "W022") || remote == pub)
       return false;
     input.erase(0, 36);
-    context = "Wirelabs/0.2.1/" + (client ? pub + remote : remote + pub);
+    context = "Wirelabs/0.2.2/" + (client ? pub + remote : remote + pub);
     Byte outbound[32] = {};
     int r = (client ? crypto_kx_client_session_keys
                     : crypto_kx_server_session_keys)(
@@ -283,10 +286,17 @@ struct Link {
       dead = true;
       return;
     }
-    string data(s.size() + crypto_secretstream_xchacha20poly1305_ABYTES, 0);
-    crypto_secretstream_xchacha20poly1305_push(
-        &tx, bytes(data), nullptr, readBytes(s), s.size(), nullptr, 0, 0);
-    output += frame(data);
+    // Write the length and ciphertext straight into the queued frame.
+    size_t offset = output.size();
+    size_t len = s.size() + crypto_secretstream_xchacha20poly1305_ABYTES;
+    output.resize(offset + 2 + len);
+    output[offset] = char(len >> 8);
+    output[offset + 1] = char(len);
+    if (crypto_secretstream_xchacha20poly1305_push(
+            &tx, bytes(output) + offset + 2, nullptr, readBytes(s), s.size(), nullptr, 0, 0)) {
+      output.resize(offset);
+      dead = true;
+    }
   }
   bool pump() {
     if (dead || (phase != Live && time(nullptr) >= until))
@@ -363,53 +373,28 @@ struct Peer {
   enum State { Idle, Joining, Chat, Retry };
   Room mls;
   MessageBudget sendRate;
-  std::map<string, Rate> attempts;
-  std::map<string, time_t> cooldown;
   string reserved;
   time_t reservationEnd = 0;
-  MessageBudget subnet;
   bool priority(const string &addr) const {
-    return addr == reserved && time(nullptr) < reservationEnd;
+    return !reserved.empty() && addr == reserved && time(nullptr) < reservationEnd;
   }
   bool reserve(const string &addr) {
-    if (!(state == Idle || (hosting && group))) return false;
+    if (!(state == Idle || (hosting && group && !locked))) return false;
     in_addr value = {};
     value.s_addr = inet_addr(addr.c_str());
     if (!allowed(ntohl(value.s_addr)) || addr != inet_ntoa(value)) return false;
+    // An explicit invitation replaces any unfinished request, never a live chat.
+    links.remove_if([](const std::unique_ptr<Link> &l){ return l->phase != Link::Live; });
     reserved = addr;
     reservationEnd = time(nullptr) + 90;
-    cooldown.erase(addr);
-    status = "Reserved for " + addr + " for 90 seconds";
+    status = "Invited " + addr + " for 90 seconds";
     return true;
   }
-  // Incomplete handshakes and approval requests share a bounded queue.
   bool admit(const string &addr) {
-    if (locked || !(state == Idle ||
-        (hosting && group && state == Chat && roster.size() < 15)))
-      return false;
-    const auto now = time(nullptr);
-    for (auto it = attempts.begin(); it != attempts.end(); )
-      if (it->second.window != now) it = attempts.erase(it); else ++it;
-    for (auto it = cooldown.begin(); it != cooldown.end(); )
-      if (it->second <= now) it = cooldown.erase(it); else ++it;
-    if (cooldown.count(addr)) return false;
-    unsigned pendingCount = 0;
-    for (const auto &link : links) {
-      if (link->phase == Link::Live || link->dead) continue;
-      if (link->ip == addr) return false;
-      ++pendingCount;
-    }
-    if (!attempts[addr].allow(16)) return false;
-    if (!priority(addr)) return pendingCount < 8 && subnet.allow();
-    // Displace only an unapproved request, never a live connection.
-    if (pendingCount >= 8) {
-      for (auto it = links.begin(); it != links.end(); ++it) {
-        if ((*it)->phase == Link::Live || (*it)->dead) continue;
-        cooldown[(*it)->ip] = now + 5;
-        links.erase(it);
-        break;
-      }
-    }
+    if (locked || !priority(addr) || !(state == Idle ||
+        (hosting && group && state == Chat && roster.size() < 15))) return false;
+    for (const auto &l : links)
+      if (l->phase != Link::Live) return false;
     return true;
   }
   bool directBound() const {
@@ -458,12 +443,14 @@ struct Peer {
     tickets.clear();
   }
   bool ready() const {
-    return !changing && (group ? (!strict || checked.size()+1 == roster.size())
+    return !changing && (group ? ((hosting || checked.count(hostName)) &&
+                                 (!strict || checked.size()+1 == roster.size()))
                                : (directBound() && mutual && checked.count(other)));
   }
   void lockRoom() {
     if (!group || !hosting)
       return;
+    reserved.clear();
     locked = !locked;
     if (locked)
       for (auto &l : links)
@@ -640,7 +627,7 @@ struct Peer {
     if (!mls.apply('H', ""))
       return stop("MLS initialization failed");
     state = Chat;
-    status = "Hosting group. Share your local address.";
+    status = "Hosting. Click Invite to allow a joining IP.";
   }
   void dial(const string &target, const string &me, bool room = false) {
     if (state != Idle)
@@ -773,7 +760,7 @@ struct Peer {
   }
   void decline() {
     if (auto l = request()) {
-      cooldown[l->ip] = time(nullptr) + 5;
+      reserved.clear();
       l->dead = true;
       status = "Request declined";
     }
@@ -844,7 +831,7 @@ struct Peer {
     return true;
   }
   string scope() const {
-    return group ? "W021/group/" + hostKey : "W021/dm/" + links.front()->context;
+    return group ? "W022/group/" + hostKey : "W022/dm/" + links.front()->context;
   }
   bool say(const string &text) {
     auto fail = [&](const string &why) { status = why; return false; };
@@ -963,7 +950,7 @@ struct Peer {
       if (changing || s.size() != 161) return false;
       const string from = s.substr(1,32), to = s.substr(33,32), id = s.substr(65,32);
       if ((!l.client && from != l.key) || from == to ||
-          !validSig(from, s.substr(97), "Wirelabs receipt 0.2.1/" + s.substr(1,96)))
+          !validSig(from, s.substr(97), "Wirelabs receipt 0.2.2/" + s.substr(1,96)))
         return false;
       if (to == identity) {
         for (auto it = pendingMessages.begin(); it != pendingMessages.end(); ++it) {
@@ -1025,12 +1012,13 @@ struct Peer {
       if (!l.bySender.emplace(who, MessageBudget(12, 8)).first->second.allow()) return false;
     } else if (!l.incoming.allow()) return false;
     seen[roster.at(who)] = seq;
+    if (group && !hosting && !checked.count(hostName)) return true;
     if (strict && !checked.count(who))
       return true;
     line(who, text);
     const string id = messageId(wire);
     const string data = identity + roster.at(who) + id;
-    l.put("Y" + data + sign("Wirelabs receipt 0.2.1/" + data));
+    l.put("Y" + data + sign("Wirelabs receipt 0.2.2/" + data));
     if (hosting && group) {
       Receipt ticket;
       ticket.digest = sender;
@@ -1098,9 +1086,14 @@ struct Peer {
     }
     return true;
   }
+  time_t lastSweep = 0;
   void tick() {
-    for (auto it = tickets.begin(); it != tickets.end(); )
-      if (it->second.until <= time(nullptr)) it = tickets.erase(it); else ++it;
+    const auto now = time(nullptr);
+    if (!tickets.empty() && now != lastSweep) {
+      lastSweep = now;
+      for (auto it = tickets.begin(); it != tickets.end(); )
+        if (it->second.until <= now) it = tickets.erase(it); else ++it;
+    }
     while (!pendingMessages.empty() && pendingMessages.begin()->second.until <= time(nullptr)) {
       status = "Delivery unconfirmed #" + std::to_string(pendingMessages.begin()->first);
       event(status);
@@ -1125,8 +1118,10 @@ struct Peer {
         string addr = inet_ntoa(a.sin_addr);
         if (!allowed(ntohl(a.sin_addr.s_addr)) || !asyncSocket(s) || !admit(addr))
           closesocket(s);
-        else
+        else {
+          reserved.clear();
           links.emplace_back(new Link(s, false, addr));
+        }
       }
     }
     for (auto it = links.begin(); it != links.end();) {
@@ -1138,7 +1133,7 @@ struct Peer {
       if (identityMismatch)
         return stop("Reconnect blocked. Host or verification mode changed.");
       if (!l.client && l.phase != Link::Live) {
-        cooldown[l.ip] = time(nullptr) + (time(nullptr) >= l.until ? 10 : 5);
+        reserved.clear();
         it = links.erase(it);
         continue;
       }
@@ -1167,7 +1162,7 @@ struct Peer {
         if (state == Chat) return stop(l.lost ? "Connection lost." : "Chat closed or invalid data received.");
         if (time(nullptr) > l.until) return stop("Connection or approval timed out.");
         if (l.phase == Link::Connecting) return stop("Cannot connect. Check IP, port and firewall.");
-        if (l.phase == Link::Keys) return stop("Handshake failed. Both sides need Wirelabs 0.2.1.");
+        if (l.phase == Link::Keys) return stop("Handshake failed. Both sides need Wirelabs 0.2.2.");
         if (l.phase == Link::Pending) return stop("Request withdrawn.");
         return stop("Join failed or declined. Check mode, nickname and room capacity.");
       }

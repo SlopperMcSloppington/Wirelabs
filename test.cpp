@@ -30,19 +30,13 @@ int main() {
   limits.commits.tokens = 0;
   CHECK(!limits.withinBudget('C', 512) && limits.withinBudget('Y', 161));
   T admission;
-  for (int i=1; i<=8; i++) {
-    string src = "192.168.1." + std::to_string(i);
-    CHECK(admission.admit(src));
-    admission.links.emplace_back(new Link(INVALID_SOCKET, false, src));
-    admission.links.back()->phase = Link::Pending;
-  }
   CHECK(!admission.admit("127.0.0.1"));
-  CHECK(admission.reserve("127.0.0.1") && admission.admit("127.0.0.1"));
-  CHECK(admission.links.size() == 7);
-  admission.links.clear();
-  admission.subnet.tokens = 0;
-  admission.subnet.last = MessageBudget::Clock::now();
-  CHECK(!admission.admit("192.168.1.100"));
+  CHECK(admission.reserve("127.0.0.1"));
+  for (int i=1; i<=32; ++i)
+    CHECK(!admission.admit("192.168.1." + std::to_string(i)));
+  CHECK(admission.admit("127.0.0.1"));
+  admission.reservationEnd = 0;
+  CHECK(!admission.admit("127.0.0.1"));
   T p[17];
   for (auto &t : p) {
     t.start(t.net);
@@ -57,21 +51,22 @@ int main() {
   };
   auto &h = p[0];
   auto &a = p[1];
+  if (!h.locked) CHECK(h.reserve("127.0.0.1"));
   a.dial(h.address(), "Early");
   pump();
   CHECK(h.request() && h.state == Peer::Idle);
   a.stop();
   pump();
   CHECK(!h.request() && !h.admit("127.0.0.1"));
-  h.cooldown.clear();
   // Model a distinct source awaiting the handshake before starting a DM.
   a.links.emplace_back(new Link(INVALID_SOCKET, false, "192.168.1.42"));
-  CHECK(!a.admit("192.168.1.42") && a.admit("192.168.1.43"));
+  CHECK(!a.admit("192.168.1.42"));
+  if (!h.locked) CHECK(h.reserve("127.0.0.1"));
   a.dial(h.address(), "Hugo");
   CHECK(a.links.size() == 1 && a.links.front()->client);
   pump();
   CHECK(h.request());
-  CHECK(!h.admit("127.0.0.1") && h.admit("192.168.1.43"));
+  CHECK(!h.admit("127.0.0.1"));
   h.links.emplace_back(new Link(INVALID_SOCKET, false, "192.168.1.43"));
   h.approve("Marisa");
   CHECK(h.directBound() && h.links.size() == 1);
@@ -102,6 +97,7 @@ int main() {
   a.links.front()->heard = time(nullptr) - 25;
   pump();
   CHECK(a.state == Peer::Retry);
+  if (!h.locked) CHECK(h.reserve("127.0.0.1"));
   a.retryAt = 0;
   pump();
   CHECK(h.request());
@@ -112,14 +108,15 @@ int main() {
   a.links.front()->output.back() ^= 1;
   pump();
   CHECK(h.state == Peer::Idle && a.log.empty() && h.log.empty());
+  if (!h.locked) CHECK(h.reserve("127.0.0.1"));
   a.dial(h.address(), "Hugo");
   pump();
   CHECK(a.code("Hugo").empty());
   h.decline();
   pump();
   CHECK(a.state == Peer::Idle);
-  CHECK(!h.admit("127.0.0.1") && h.admit("192.168.1.43"));
-  h.cooldown["127.0.0.1"] = 0;
+  CHECK(!h.admit("127.0.0.1"));
+  if (!h.locked) CHECK(h.reserve("127.0.0.1"));
   p[3].dial(h.address(), "Hugo");
   pump();
   h.approve("Marisa");
@@ -133,9 +130,10 @@ int main() {
   h.links.emplace_back(new Link(INVALID_SOCKET, false, "192.168.1.42"));
   h.links.front()->until = 0;
   h.tick();
-  CHECK(!h.admit("192.168.1.42") && h.admit("192.168.1.43"));
+  CHECK(!h.admit("192.168.1.42"));
   CHECK(h.links.empty() && h.state == Peer::Chat);
   for (int i = 1; i <= 14; i++) {
+    if (!h.locked) CHECK(h.reserve("127.0.0.1"));
     p[i].dial(h.address(), i == 1 ? "Hugo" : "User" + std::to_string(i), true);
     pump();
     CHECK(h.request());
@@ -155,13 +153,16 @@ int main() {
     h.approve("Host");
     pump();
     CHECK(p[i].state == Peer::Chat);
+    CHECK(!p[i].ready() && !p[i].say("before host verification"));
+    CHECK(!p[i].verify("Host", "wrong"));
+    CHECK(p[i].verify("Host", h.code("Host")) && p[i].ready());
     if (i == 1) {
       CHECK(prior == a.code("Hugo"));
+      if (!h.locked) CHECK(h.reserve("127.0.0.1"));
       p[16].dial(h.address(), "HUGO", true);
       pump();
       CHECK(!h.request() && p[16].state == Peer::Idle);
       CHECK(!h.admit("127.0.0.1"));
-      h.cooldown.clear();
     }
   }
   for (int i = 0; i < 15; i++) {
@@ -176,6 +177,7 @@ int main() {
   for (int i = 0; i < 15; i++)
     CHECK(p[i].pendingMessages.empty() && p[i].events.find("Delivered") != string::npos);
   CHECK(h.tickets.empty());
+  if (!h.locked) CHECK(h.reserve("127.0.0.1"));
   p[15].dial(h.address(), "Extra", true);
   pump();
   CHECK(p[15].state == Peer::Idle && !h.request());
@@ -183,13 +185,15 @@ int main() {
   CHECK(p[2].verify("Hugo", a.code("Hugo")));
   a.stop();
   pump();
-  CHECK(p[2].checked.empty() && p[2].roster.size() == 14);
+  CHECK(p[2].checked.size() == 1 && p[2].checked.count("Host") && p[2].roster.size() == 14);
+  if (!h.locked) CHECK(h.reserve("127.0.0.1"));
   p[15].dial(h.address(), "Hugo", true);
   pump();
   h.approve("Host");
   pump();
   CHECK(p[15].log.empty());
   CHECK(p[2].verify("Hugo", p[15].code("Hugo")));
+  CHECK(p[15].verify("Host", h.code("Host")));
   CHECK(p[15].say("rejoined"));
   pump();
   CHECK(p[2].log.find("rejoined") != string::npos);
@@ -201,6 +205,7 @@ int main() {
   CHECK(!plain("\xc0\x80") && !plain("\xed\xa0\x80") &&
         !plain("\xf4\x90\x80\x80"));
   h.host("Owner", true);
+  if (!h.locked) CHECK(h.reserve("127.0.0.1"));
   a.dial(h.address(), "Hugo", true);
   pump();
   CHECK(h.request());
@@ -218,11 +223,13 @@ int main() {
   h.lockRoom();
   pump();
   CHECK(a.locked);
+  if (!h.locked) CHECK(h.reserve("127.0.0.1"));
   b.dial(h.address(), "Bob", true);
   pump();
   CHECK(!h.request() && b.state == Peer::Idle);
   h.lockRoom();
   pump();
+  if (!h.locked) CHECK(h.reserve("127.0.0.1"));
   b.dial(h.address(), "Bob", true);
   pump();
   CHECK(h.request());
@@ -247,6 +254,7 @@ int main() {
   a.links.front()->heard = time(nullptr) - 25;
   pump();
   CHECK(a.state == Peer::Retry && h.roster.size() == 1);
+  if (!h.locked) CHECK(h.reserve("127.0.0.1"));
   a.retryAt = 0;
   pump();
   CHECK(h.request() && a.identity == old);
@@ -268,6 +276,7 @@ int main() {
     h.stop();
     if (changed) h.seeded = false;
     h.host("Owner", changed != 0);
+    if (!h.locked) CHECK(h.reserve("127.0.0.1"));
     a.retryAt = 0;
     pump();
     CHECK(h.request());
@@ -279,6 +288,7 @@ int main() {
     h.stop();
     if (!changed) {
       h.host("Owner", true);
+      if (!h.locked) CHECK(h.reserve("127.0.0.1"));
       a.dial(h.address(), "Hugo", true);
       pump();
       h.approve("Owner", a.fingerprint(a.name, a.identity));
