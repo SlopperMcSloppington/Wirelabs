@@ -24,6 +24,20 @@ int main() {
   for (int i = 0; i < 8; ++i) CHECK(rate.allow(now));
   CHECK(!rate.allow(now + std::chrono::milliseconds(124)));
   CHECK(rate.allow(now + std::chrono::milliseconds(125)));
+  T admission;
+  for (int i=1; i<=8; i++) {
+    string src = "192.168.1." + std::to_string(i);
+    CHECK(admission.admit(src));
+    admission.links.emplace_back(new Link(INVALID_SOCKET, false, src));
+    admission.links.back()->phase = Link::Pending;
+  }
+  CHECK(!admission.admit("127.0.0.1"));
+  CHECK(admission.reserve("127.0.0.1") && admission.admit("127.0.0.1"));
+  CHECK(admission.links.size() == 7);
+  admission.links.clear();
+  admission.subnet.tokens = 0;
+  admission.subnet.last = MessageBudget::Clock::now();
+  CHECK(!admission.admit("192.168.1.100"));
   T p[17];
   for (auto &t : p) {
     t.start(t.net);
@@ -38,6 +52,13 @@ int main() {
   };
   auto &h = p[0];
   auto &a = p[1];
+  a.dial(h.address(), "Early");
+  pump();
+  CHECK(h.request() && h.state == Peer::Idle);
+  a.stop();
+  pump();
+  CHECK(!h.request() && !h.admit("127.0.0.1"));
+  h.cooldown.clear();
   // Model a distinct source awaiting the handshake before starting a DM.
   a.links.emplace_back(new Link(INVALID_SOCKET, false, "192.168.1.42"));
   CHECK(!a.admit("192.168.1.42") && a.admit("192.168.1.43"));
@@ -121,6 +142,8 @@ int main() {
       p[16].dial(h.address(), "HUGO", true);
       pump();
       CHECK(!h.request() && p[16].state == Peer::Idle);
+      CHECK(!h.admit("127.0.0.1"));
+      h.cooldown.clear();
     }
   }
   for (int i = 0; i < 15; i++) {

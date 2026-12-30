@@ -341,14 +341,31 @@ struct Link {
   }
 };
 struct Peer {
-  enum State { Idle, Joining, Ask, Chat, Retry };
+  enum State { Idle, Joining, Chat, Retry };
   Room mls;
   MessageBudget sendRate;
   std::map<string, Rate> attempts;
   std::map<string, time_t> cooldown;
+  string reserved;
+  time_t reservationEnd = 0;
+  MessageBudget subnet;
+  bool priority(const string &addr) const {
+    return addr == reserved && time(nullptr) < reservationEnd;
+  }
+  bool reserve(const string &addr) {
+    if (!(state == Idle || (hosting && group))) return false;
+    in_addr value = {};
+    value.s_addr = inet_addr(addr.c_str());
+    if (!allowed(ntohl(value.s_addr)) || addr != inet_ntoa(value)) return false;
+    reserved = addr;
+    reservationEnd = time(nullptr) + 90;
+    cooldown.erase(addr);
+    status = "Reserved for " + addr + " for 90 seconds";
+    return true;
+  }
   // Incomplete handshakes and approval requests share a bounded queue.
   bool admit(const string &addr) {
-    if (locked || !(state == Idle || state == Ask ||
+    if (locked || !(state == Idle ||
         (hosting && group && state == Chat && roster.size() < 15)))
       return false;
     const auto now = time(nullptr);
@@ -363,7 +380,18 @@ struct Peer {
       if (link->ip == addr) return false;
       ++pendingCount;
     }
-    return pendingCount < 8 && attempts[addr].allow(16);
+    if (!attempts[addr].allow(16)) return false;
+    if (!priority(addr)) return pendingCount < 8 && subnet.allow();
+    // Displace only an unapproved request, never a live connection.
+    if (pendingCount >= 8) {
+      for (auto it = links.begin(); it != links.end(); ++it) {
+        if ((*it)->phase == Link::Live || (*it)->dead) continue;
+        cooldown[(*it)->ip] = now + 5;
+        links.erase(it);
+        break;
+      }
+    }
+    return true;
   }
   bool directBound() const {
     if (state != Chat || group || links.size() != 1 || roster.size() != 2)
@@ -468,6 +496,7 @@ struct Peer {
   }
   void start(Net n) {
     if (state != Idle) return;
+    reserved.clear();
     links.clear();
     if (server != INVALID_SOCKET)
       closesocket(server);
@@ -549,6 +578,7 @@ struct Peer {
   void stop(const string &why = "Disconnected") {
     for (auto &l : links)
       l->bye();
+    reserved.clear();
     links.clear();
     mls.reset();
     changing = locked = strict = false;
@@ -584,6 +614,7 @@ struct Peer {
       status = "Choose a valid nickname and local address";
       return;
     }
+    reserved.clear();
     links.clear();
     init(me, true, true);
     strict = require;
@@ -630,6 +661,7 @@ struct Peer {
       status = "Connection failed";
       return;
     }
+    reserved.clear();
     links.clear();
     init(me, room, false);
     links.emplace_back(new Link(fd, true, target));
@@ -638,6 +670,9 @@ struct Peer {
     status = "Connecting...";
   }
   Link *request() {
+    for (auto &l : links)
+      if (l->phase == Link::Pending && !l->dead && priority(l->ip))
+        return l.get();
     for (auto &l : links)
       if (l->phase == Link::Pending && !l->dead)
         return l.get();
@@ -662,8 +697,8 @@ struct Peer {
     if (!l)
       return;
     if (time(nullptr) >= l->until) return;
-    if (!group && state != Ask) return;
-    if (state == Ask) {
+    if (!group && state != Idle) return;
+    if (!group) {
       if (!nick(me) || lower(me) == lower(l->user)) {
         status = "Choose a valid, different nickname";
         return;
@@ -707,6 +742,7 @@ struct Peer {
       l->put("W" + welcome);
       event(l->user + " joined");
     }
+    if (priority(l->ip)) reserved.clear();
     roster[l->user] = l->key;
     l->heard = time(nullptr);
     l->phase = Link::Live;
@@ -860,7 +896,7 @@ struct Peer {
 
     if (l.phase == Link::Request || l.phase == Link::Waiting) {
       if (l.client && state != Joining) return false;
-      if (!l.client && !group && state != Idle && state != Ask) return false;
+      if (!l.client && !group && state != Idle) return false;
       bool client = l.client;
       if (s.size() < 99 || s.size() > 122 || s[0] != (client ? 'A' : 'Q'))
         return false;
@@ -888,12 +924,7 @@ struct Peer {
           return false;
         l.phase = Link::Pending;
         l.until = time(nullptr) + (group && strict ? 60 : 30);
-        if (!group) {
-          state = Ask;
-          other = u;
-          ip = l.ip;
-          status = "Incoming direct chat";
-        }
+
       }
       return true;
     }
@@ -1073,8 +1104,7 @@ struct Peer {
       if (identityMismatch)
         return stop("Reconnect blocked. Host or verification mode changed.");
       if (!l.client && l.phase != Link::Live) {
-        if (time(nullptr) >= l.until)
-          cooldown[l.ip] = time(nullptr) + 10;
+        cooldown[l.ip] = time(nullptr) + (time(nullptr) >= l.until ? 10 : 5);
         it = links.erase(it);
         continue;
       }
@@ -1125,17 +1155,6 @@ struct Peer {
       it = links.erase(it);
       if (active)
         rosterUpdate();
-    }
-    if (state == Ask) {
-      if (auto next = request()) {
-        other = next->user;
-        ip = next->ip;
-      } else {
-        state = Idle;
-        ip.clear();
-        other.clear();
-        status = "Request closed";
-      }
     }
   }
 };

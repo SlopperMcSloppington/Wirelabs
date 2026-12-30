@@ -1,5 +1,6 @@
 #include "peer.h"
 #include <FL/Fl.H>
+#include <FL/fl_ask.H>
 #include <FL/Fl_Box.H>
 #include <FL/Fl_Button.H>
 #include <FL/Fl_Choice.H>
@@ -34,7 +35,10 @@ struct App : Peer {
   Fl_Double_Window win{700, 420, "Wirelabs  /  0.2"};
   Fl_Input user{74, 8, 163, 25, "Nickname "};
   Fl_Choice local{350, 8, 187, 25, "Local address "};
-  Fl_Button copy{543, 8, 149, 25, "Copy address"};
+  Fl_Button copy{543, 8, 72, 25, "Copy IP"};
+  Fl_Button reserveBtn{618, 8, 74, 25, "Reserve"};
+  Fl_Button acceptDM{560, 392, 133, 24, "Accept DM"};
+  Fl_Button declineDM{406, 392, 145, 24, "Decline DM"};
   Fl_Choice mode{397, 39, 140, 25};
   Fl_Input target{74, 39, 317, 25, "IP:port "};
   Fl_Button go{543, 39, 149, 25, "Connect"};
@@ -212,8 +216,16 @@ struct App : Peer {
       sendBtn.deactivate();
     }
 
-    bool ask = l != nullptr, idle = state == Idle, live = state == Chat;
+    bool idle = state == Idle, live = state == Chat, ask = l && live;
+    bool incoming = idle && l;
+    if (incoming) {
+      acceptDM.show(); declineDM.show(); members.hide();
+    } else {
+      acceptDM.hide(); declineDM.hide(); members.show();
+    }
+    if (idle || (hosting && group)) reserveBtn.activate(); else reserveBtn.deactivate();
     string text =
+        incoming ? l->user + " (" + l->ip + ") wants a DM" :
         ask && live ? l->user + " (" + l->ip +
                           (strict ? ") - enter their code" : ") wants to join")
                     : status;
@@ -259,7 +271,7 @@ struct App : Peer {
       else
         w.hide();
     };
-    enable(user, idle || state == Ask);
+    enable(user, idle);
     enable(local, idle && nets.size() > 1);
     enable(target, idle && mode.value() != 1 && mode.value() != 3);
     bool pendingCode = state == Joining && group;
@@ -287,12 +299,6 @@ struct App : Peer {
     enable(msg, live && ready());
     enable(sendBtn, live && ready());
     enable(members, live);
-    if (state == Ask) {
-      note(
-          other + " (" + ip +
-          ") wants to chat. Enter your nickname and choose Accept or Decline.");
-      user.take_focus();
-    }
     if (live && change) {
       note("");
       if (group && !hosting)
@@ -317,7 +323,14 @@ struct App : Peer {
     }
   }
   void action(Fl_Widget *w) {
-    if (w == &side) {
+    if (w == &reserveBtn) {
+      const char *addr = fl_input("Reserve one request for a LAN IPv4 address (90 seconds).");
+      if (addr && !reserve(addr)) status = "Enter an IPv4 address on this LAN.";
+    } else if (w == &acceptDM && state == Idle && shown && shown == request()) {
+      approve(user.value());
+    } else if (w == &declineDM && state == Idle && shown && shown == request()) {
+      decline();
+    } else if (w == &side) {
       expanded = !expanded;
       side.label(expanded ? "Hide members" : "Show members");
     } else if (w == &lockBtn)
@@ -343,12 +356,12 @@ struct App : Peer {
     else if (w == &hang)
       stop();
     else if (w == &user) {
-      if (state == Ask || (mode.value() == 1 || mode.value() == 3))
+      if ((mode.value() == 1 || mode.value() == 3))
         go.take_focus();
       else
         target.take_focus();
     } else if (w == &go || w == &target) {
-      if (request()) {
+      if (hosting && group && request() && request() == shown) {
         approve(user.value(), proof.value());
         if (strict && request() && request() == shown) {
           proof.value("");
@@ -384,7 +397,7 @@ struct App : Peer {
       w->labelcolor(fl_rgb_color(42, 46, 51));
       w->selection_color(fl_rgb_color(64, 120, 181));
     }
-    for (Fl_Button *b : {&copy, &go, &no, &hang, &sendBtn, &members, &removeBtn,
+    for (Fl_Button *b : {&reserveBtn, &acceptDM, &declineDM, &copy, &go, &no, &hang, &sendBtn, &members, &removeBtn,
                          &lockBtn, &side, &copyCode}) {
       b->box(FL_FREE_BOXTYPE);
       b->down_box((Fl_Boxtype)(FL_FREE_BOXTYPE + 1));

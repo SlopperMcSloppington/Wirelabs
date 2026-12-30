@@ -9,14 +9,14 @@ Windows 7 or newer (32-bit x86 build, untested on Windows). Run the downloaded E
 Linux x86-64 with glibc 2.39 or later, X11 or XWayland and standard X libraries. Make the standalone binary executable and launch it, or install the Debian package for a menu shortcut. Built on Debian 13. Void glibc is a testing target. No musl build.
 
 1. Choose a nickname (1 to 24 ASCII letters, digits, dots, hyphens or underscores). Messages support up to 1,000 Unicode characters in UTF-8. Fonts determine which characters render.
-2. Choose your LAN adapter if necessary. Click Copy address to share your IP and TCP port with someone on the same private IPv4 subnet. TCP ports 42800 through 42899 are used. Allow only the displayed port on your trusted network. No port forwarding. A loopback address works for tests on one PC only.
+2. Choose your LAN adapter if necessary. Click Copy IP to share your IP and TCP port with someone on the same private IPv4 subnet. TCP ports 42800 through 42899 are used. Allow only the displayed port on your trusted network. No port forwarding. A loopback address works for tests on one PC only.
 3. For a DM, both people select Direct chat. One enters the other person's address and clicks Connect. The recipient accepts or declines.
 4. For a group, select Host group or Verified host and click Host. Everyone else selects Join group and enters the host address. The host approves each request. The 15-person limit includes the host.
 5. Enter sends. Disconnect clears your conversation. The host leaving ends a group. No offline delivery. Match each queued number with its Delivered line. A receipt means each recipient app accepted the message. It does not mean everyone read it. Missing receipts after 15 seconds, roster changes and disconnects leave delivery unconfirmed. Check with recipients before resending. Messages are never automatically resent to a different roster.
 
 ## Connection handling in 0.2
 
-Direct chats use one connection. Accepting one closes competing requests. Starting an outgoing connection or hosting clears incomplete inbound handshakes. Only one pending request per source IP is allowed, with up to eight pending separately from group seats. A handshake stage expires after five seconds. Approve within 30 seconds (60 for verified groups). Declines pause new requests from that address for five seconds, timeouts for ten. Devices sharing an IP should join one at a time.
+Direct chats use one connection. Accepting one closes competing requests. Starting an outgoing connection or hosting clears incomplete inbound handshakes. Only one pending request per source IP is allowed, with up to eight pending separately from group seats. A handshake stage expires after five seconds. Approve within 30 seconds (60 for verified groups). Declines pause new requests from that address for five seconds, timeouts for ten. Withdrawn and invalid requests also trigger a five-second pause. A shared admission limit applies across the subnet. Use Reserve to prioritise a specific LAN IPv4 address for 90 seconds, even with a full queue. This never approves a member or bypasses verification. Incoming DM controls remain separate from Connect, Host and Join. Devices sharing an IP should join one at a time.
 
 ## Verification and controls
 

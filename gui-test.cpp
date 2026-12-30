@@ -21,10 +21,17 @@ int main() {
       Fl::wait(.04);
   };
   a.user.value("Host");
+  b.user.value("Guest");
+  b.target.value(a.address().c_str());
+  b.go.do_callback();
+  pump();
+  CHECK(a.request() && a.mode.active() && a.target.visible() && a.acceptDM.visible());
   a.mode.value(1);
   a.mode.do_callback();
   a.go.do_callback();
   CHECK(a.state == Peer::Chat);
+  pump();
+  CHECK(b.state == Peer::Idle);
   for (auto t : {&b, &c}) {
     t->user.value(t == &b ? "Hugo" : "Marisa");
     t->mode.value(2);
