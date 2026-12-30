@@ -32,7 +32,7 @@ struct App : Peer {
       {fl_rgb_color(102, 111, 122), FL_HELVETICA, 14, 0},
       {fl_rgb_color(34, 91, 149), FL_HELVETICA_BOLD, 14, 0},
       {fl_rgb_color(58, 65, 72), FL_HELVETICA_BOLD, 14, 0}};
-  Fl_Double_Window win{700, 420, "Wirelabs  /  0.2"};
+  Fl_Double_Window win{700, 420, "Wirelabs  /  0.2.1"};
   Fl_Input user{74, 8, 163, 25, "Nickname "};
   Fl_Choice local{350, 8, 187, 25, "Local address "};
   Fl_Button copy{543, 8, 72, 25, "Copy IP"};

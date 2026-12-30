@@ -185,9 +185,11 @@ struct Rate {
 struct MessageBudget {
   using Clock = std::chrono::steady_clock;
   Clock::time_point last = Clock::now();
-  double tokens = 8;
+  double tokens, capacity, perSecond;
+  MessageBudget(double burst = 8, double rate = 8)
+      : tokens(burst), capacity(burst), perSecond(rate) {}
   bool allow(Clock::time_point now = Clock::now()) {
-    tokens = std::min(8.0, tokens + 8 * std::chrono::duration<double>(now-last).count());
+    tokens = std::min(capacity, tokens + perSecond * std::chrono::duration<double>(now-last).count());
     last = now;
     if (tokens < 1) return false;
     tokens -= 1;
@@ -201,6 +203,23 @@ inline string messageId(const string &wire) {
 }
 struct Link {
   MessageBudget incoming;
+  MessageBudget updates{20, 5}, commits{16, 4}, receipts{160, 128}, messages{128, 120};
+  std::map<string, MessageBudget> bySender;
+  string lastRoster;
+  bool welcomed = false;
+  bool withinBudget(char type, size_t size) {
+    switch (type) {
+      case 'R': return size <= 858 && updates.allow();
+      case 'C': return size <= 30001 && commits.allow();
+      case 'W':
+        if (welcomed || size > 30001) return false;
+        welcomed = true;
+        return true;
+      case 'Y': return size == 161 && receipts.allow();
+      case 'Z': return size <= 8192 && messages.allow();
+      default: return true;
+    }
+  }
   string package;
   Rate traffic;
   time_t heard = time(nullptr), ping = time(nullptr);
@@ -229,7 +248,7 @@ struct Link {
       : fd(s), client(dial), phase(dial ? Connecting : Keys),
         until(time(nullptr) + (dial ? 12 : 5)), ip(addr) {
     crypto_kx_keypair(bytes(pub), sk);
-    output = "WL02" + pub;
+    output = "W021" + pub;
   }
   ~Link() {
     closesocket(fd);
@@ -240,10 +259,10 @@ struct Link {
   }
   bool handshake() {
     remote = input.substr(4, 32);
-    if (input.compare(0, 4, "WL02") || remote == pub)
+    if (input.compare(0, 4, "W021") || remote == pub)
       return false;
     input.erase(0, 36);
-    context = "Wirelabs/0.2/" + (client ? pub + remote : remote + pub);
+    context = "Wirelabs/0.2.1/" + (client ? pub + remote : remote + pub);
     Byte outbound[32] = {};
     int r = (client ? crypto_kx_client_session_keys
                     : crypto_kx_server_session_keys)(
@@ -825,7 +844,7 @@ struct Peer {
     return true;
   }
   string scope() const {
-    return group ? "WL02/group/" + hostKey : "WL02/dm/" + links.front()->context;
+    return group ? "W021/group/" + hostKey : "W021/dm/" + links.front()->context;
   }
   bool say(const string &text) {
     auto fail = [&](const string &why) { status = why; return false; };
@@ -860,7 +879,8 @@ struct Peer {
     return true;
   }
   bool parse(Link &l, const string &wire) {
-    if (!l.traffic.allow(group ? (l.client ? 2400 : 180) : 32))
+    if (wire.empty() || !l.traffic.allow(group ? (l.client ? 540 : 180) : 32) ||
+        (group && l.client && !l.withinBudget(wire[0], wire.size())))
       return false;
     l.heard = time(nullptr);
     string s = wire;
@@ -888,7 +908,7 @@ struct Peer {
       if (s.size() < 3 || s[0] != 'J')
         return false;
       unsigned n = (Byte)s[1];
-      if (n < 99 || n > 122 || s.size() <= n + 2)
+      if (n < 99 || n > 122 || s.size() <= n + 2 || s.size() - n - 2 > 1024)
         return false;
       l.package = s.substr(n + 2);
       s = s.substr(2, n);
@@ -930,13 +950,20 @@ struct Peer {
     }
     if (l.phase != Link::Live)
       return false;
-    if (l.client && s[0] == 'R')
-      return update(s);
+    if (l.client && s[0] == 'R') {
+      if (group && !l.welcomed) return false;
+      if (!changing && s == l.lastRoster) return true;
+      if (!update(s)) return false;
+      l.lastRoster = s;
+      for (auto it = l.bySender.begin(); it != l.bySender.end(); )
+        if (!roster.count(it->first)) it = l.bySender.erase(it); else ++it;
+      return true;
+    }
     if (state == Chat && s[0] == 'Y') {
       if (changing || s.size() != 161) return false;
       const string from = s.substr(1,32), to = s.substr(33,32), id = s.substr(65,32);
       if ((!l.client && from != l.key) || from == to ||
-          !validSig(from, s.substr(97), "Wirelabs receipt 0.2/" + s.substr(1,96)))
+          !validSig(from, s.substr(97), "Wirelabs receipt 0.2.1/" + s.substr(1,96)))
         return false;
       if (to == identity) {
         for (auto it = pendingMessages.begin(); it != pendingMessages.end(); ++it) {
@@ -994,14 +1021,16 @@ struct Peer {
       seq = seq * 256 + (Byte)body[i];
     if (seq <= seen[roster.at(who)])
       return false;
-    if ((!group || hosting) && !l.incoming.allow()) return false;
+    if (group && l.client) {
+      if (!l.bySender.emplace(who, MessageBudget(12, 8)).first->second.allow()) return false;
+    } else if (!l.incoming.allow()) return false;
     seen[roster.at(who)] = seq;
     if (strict && !checked.count(who))
       return true;
     line(who, text);
     const string id = messageId(wire);
     const string data = identity + roster.at(who) + id;
-    l.put("Y" + data + sign("Wirelabs receipt 0.2/" + data));
+    l.put("Y" + data + sign("Wirelabs receipt 0.2.1/" + data));
     if (hosting && group) {
       Receipt ticket;
       ticket.digest = sender;
@@ -1051,11 +1080,16 @@ struct Peer {
     }
     if (l.client && state == Joining && time(nullptr) > l.until)
       return false;
-    for (int i = 0; i < 128; i++) {
+    // Bound work between GUI events even if the group host never stops writing.
+    const auto deadline = MessageBudget::Clock::now() + std::chrono::milliseconds(5);
+    size_t processed = 0;
+    for (int i = 0; i < 24 && processed < 32768; i++) {
+      if (i && MessageBudget::Clock::now() >= deadline) break;
       string s;
       int r = l.pull(s);
       if (!r)
         return true;
+      processed += s.size();
       bool valid = r > 0 && parse(l, s);
       if (!s.empty())
         sodium_memzero(bytes(s), s.size());
@@ -1133,7 +1167,7 @@ struct Peer {
         if (state == Chat) return stop(l.lost ? "Connection lost." : "Chat closed or invalid data received.");
         if (time(nullptr) > l.until) return stop("Connection or approval timed out.");
         if (l.phase == Link::Connecting) return stop("Cannot connect. Check IP, port and firewall.");
-        if (l.phase == Link::Keys) return stop("Handshake failed. Both sides need Wirelabs 0.2.");
+        if (l.phase == Link::Keys) return stop("Handshake failed. Both sides need Wirelabs 0.2.1.");
         if (l.phase == Link::Pending) return stop("Request withdrawn.");
         return stop("Join failed or declined. Check mode, nickname and room capacity.");
       }

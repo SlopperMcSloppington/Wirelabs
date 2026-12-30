@@ -19,14 +19,14 @@ Categories=Network;Chat;
 DESKTOP
 cat > "$d/DEBIAN/control" <<CONTROL
 Package: wirelabs
-Version: 0.2
+Version: 0.2.1
 Architecture: amd64
 Section: net
 Priority: optional
 Maintainer: Wirelabs <wirelabs@localhost.invalid>
 Depends: libc6 (>= 2.39), libstdc++6 (>= 14), libgcc-s1, libx11-6, libxext6, libxft2, libfontconfig1, libxrender1, libxinerama1, libxcursor1, libxfixes3
-Description: Wirelabs encrypted LAN messenger (0.2)
+Description: Wirelabs encrypted LAN messenger (0.2.1)
  Direct chats and hosted groups for up to fifteen people.
 CONTROL
 chmod 755 "$d"
-dpkg-deb --root-owner-group --build "$d" "${2:-wirelabs_0.2_amd64.deb}"
+dpkg-deb --root-owner-group --build "$d" "${2:-wirelabs_0.2.1_amd64.deb}"

@@ -24,6 +24,11 @@ int main() {
   for (int i = 0; i < 8; ++i) CHECK(rate.allow(now));
   CHECK(!rate.allow(now + std::chrono::milliseconds(124)));
   CHECK(rate.allow(now + std::chrono::milliseconds(125)));
+  Link limits(INVALID_SOCKET, true, "127.0.0.1");
+  CHECK(limits.withinBudget('W', 256) && !limits.withinBudget('W', 256));
+  CHECK(!limits.withinBudget('Z', 8193) && !limits.withinBudget('R', 859));
+  limits.commits.tokens = 0;
+  CHECK(!limits.withinBudget('C', 512) && limits.withinBudget('Y', 161));
   T admission;
   for (int i=1; i<=8; i++) {
     string src = "192.168.1." + std::to_string(i);
@@ -134,6 +139,19 @@ int main() {
     p[i].dial(h.address(), i == 1 ? "Hugo" : "User" + std::to_string(i), true);
     pump();
     CHECK(h.request());
+    if (i == 2) {
+      // A failed admission must not disturb the existing two-member group.
+      auto applicant = h.request();
+      string member = applicant->key + applicant->user;
+      string prefix = char(member.size()) + member;
+      string proposal = prefix + applicant->package;
+      string before, after, unused;
+      CHECK(h.mls.run('R', "", before));
+      CHECK(!h.mls.run('A', prefix + string(1025, 'x'), unused));
+      Byte tiny[1];
+      CHECK(room_call(h.mls.p, 'A', readBytes(proposal), proposal.size(), tiny, 1) < 0);
+      CHECK(h.mls.run('R', "", after) && before == after);
+    }
     h.approve("Host");
     pump();
     CHECK(p[i].state == Peer::Chat);

@@ -14,7 +14,7 @@ use std::{
     ptr, slice,
 };
 type ResultV = Result<Vec<u8>, ()>;
-type Ops = Box<dyn FnMut(u8, &[u8]) -> ResultV>;
+type Ops = Box<dyn FnMut(u8, &[u8], usize) -> ResultV>;
 pub struct Session(Ops);
 fn id(s: &SigningIdentity) -> ResultV {
     let mut b = s.signature_key.as_bytes().to_vec();
@@ -25,7 +25,7 @@ fn id(s: &SigningIdentity) -> ResultV {
     b.extend(n);
     Ok(b)
 }
-fn run<C: MlsConfig>(c: &Client<C>, state: &mut Option<Group<C>>, op: u8, x: &[u8]) -> ResultV {
+fn run<C: MlsConfig>(c: &Client<C>, state: &mut Option<Group<C>>, op: u8, x: &[u8], cap: usize) -> ResultV {
     let decode = |b: &[u8]| MlsMessage::from_bytes(b).map_err(|_| ());
     match op {
         b'H' => {
@@ -49,11 +49,16 @@ fn run<C: MlsConfig>(c: &Client<C>, state: &mut Option<Group<C>>, op: u8, x: &[u
     match op {
         b'A' => {
             let len = *x.first().ok_or(())? as usize;
-            let msg = decode(x.get(len + 1..).ok_or(())?)?;
+            let package = x.get(len + 1..).ok_or(())?;
+            if package.len() > 1024 { return Err(()); }
+            let msg = decode(package)?;
             if id(msg.as_key_package().ok_or(())?.signing_identity())? != x[1..1 + len] {
                 return Err(());
             }
-            let co = g
+            // Stage on a copy. Every failure, including a short FFI buffer,
+            // discards the pending commit without changing the live epoch.
+            let mut staged = g.clone();
+            let co = staged
                 .commit_builder()
                 .add_member(msg)
                 .map_err(|_| ())?
@@ -72,7 +77,9 @@ fn run<C: MlsConfig>(c: &Client<C>, state: &mut Option<Group<C>>, op: u8, x: &[u
             let mut out = (commit.len() as u16).to_be_bytes().to_vec();
             out.extend(commit);
             out.extend(welcome);
-            g.apply_pending_commit().map_err(|_| ())?;
+            if out.len() > cap { return Err(()); }
+            staged.apply_pending_commit().map_err(|_| ())?;
+            *g = staged;
             Ok(out)
         }
         b'D' => {
@@ -82,14 +89,20 @@ fn run<C: MlsConfig>(c: &Client<C>, state: &mut Option<Group<C>>, op: u8, x: &[u
                 .find(|m| id(&m.signing_identity).ok().as_deref() == Some(x))
                 .ok_or(())?
                 .index;
-            let co = g
+            // Stage on a copy. Every failure, including a short FFI buffer,
+            // discards the pending commit without changing the live epoch.
+            let mut staged = g.clone();
+            let co = staged
                 .commit_builder()
                 .remove_member(index)
                 .map_err(|_| ())?
                 .build()
                 .map_err(|_| ())?;
             let out = co.commit_message.to_bytes().map_err(|_| ())?;
-            g.apply_pending_commit().map_err(|_| ())?;
+            if out.len() > 30000 { return Err(()); }
+            if out.len() > cap { return Err(()); }
+            staged.apply_pending_commit().map_err(|_| ())?;
+            *g = staged;
             Ok(out)
         }
         b'C' => match g.process_incoming_message(decode(x)?).map_err(|_| ())? {
@@ -152,8 +165,8 @@ pub unsafe extern "C" fn room_new(sk: *const u8, name: *const u8, len: usize) ->
             .signing_identity(si, key.to_vec().into(), CipherSuite::CURVE25519_AES128)
             .build();
         let mut state = None;
-        Box::into_raw(Box::new(Session(Box::new(move |op, x| {
-            run(&client, &mut state, op, x)
+        Box::into_raw(Box::new(Session(Box::new(move |op, x, cap| {
+            run(&client, &mut state, op, x, cap)
         }))))
     })
     .unwrap_or(ptr::null_mut())
@@ -171,7 +184,7 @@ pub unsafe extern "C" fn room_call(
         return -1;
     }
     catch_unwind(AssertUnwindSafe(|| {
-        let v = match ((*p).0)(op, slice::from_raw_parts(src, len)) {
+        let v = match ((*p).0)(op, slice::from_raw_parts(src, len), cap) {
             Ok(v) if v.len() <= cap => v,
             _ => return -1,
         };
